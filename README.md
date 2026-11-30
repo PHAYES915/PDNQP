@@ -1,0 +1,110 @@
+# PDNQP in C++ and CUDA
+
+This library seeks a first-order stationary point of a sparse, box-constrained quadratic program with linear equalities and inequalities. The Hessian may be indefinite. It implements the residual-form proximal augmented-Lagrangian method of Chen and Lu and ports the performance-critical rAPDHG updates from PDQP.jl. All solver arithmetic uses double precision. [PDNQP paper, §§2–4 and Appendix A](https://arxiv.org/pdf/2609.19557) · [Pinned PDQP.jl source](https://github.com/jinwen-yang/PDQP.jl/tree/135035a55348736b6748dd6511f974db7e615160)
+
+## Build and run
+
+The CPU build requires a C++17 compiler and CMake 3.22 or later. Run these commands from the project root.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+./build/pdnqp-solve examples/HS44.qp --backend cpu --solution hs44.json
+```
+
+The H100 build requires NVIDIA CUDA Toolkit 12 or later, cuSPARSE, and a supported host compiler.
+
+```sh
+cmake -S . -B build-cuda -DCMAKE_BUILD_TYPE=Release -DPDNQP_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90
+cmake --build build-cuda --config Release --parallel
+ctest --test-dir build-cuda -C Release --output-on-failure
+./build-cuda/pdnqp-solve examples/HS44.qp --backend cuda
+```
+
+Choose the compute capability of the target device when building for another GPU. On Windows the executables have an `.exe` suffix. Visual Studio's multi-configuration generator puts them under `Release/`. The CLI selects CUDA by default in a CUDA build. The library accepts an explicit `pdnqp::Backend`.
+
+## Solver code
+
+| File | Responsibility |
+| --- | --- |
+| [outer_solver.cpp](src/outer_solver.cpp) | Algorithm 3, multiplier and penalty updates, tolerance schedules, center acceptance, resource limits, and unscaling |
+| [inner_solver.cpp](src/inner_solver.cpp) | Algorithm 4, residual-consistent warm starts, inner Ruiz scaling, diagonal steps, trial acceptance, averages, stopping and restarts |
+| [cuda_kernels.cu](src/cuda_kernels.cu) and [execution.hpp](src/execution.hpp) | Device memory, reusable CSR descriptors, cuSPARSE SpMV, CUDA graph replay, parallel component updates and FP64 reductions |
+| [scaling.cpp](src/scaling.cpp) | Outer Ruiz sweeps, objective scaling, Lanczos estimate for `1/gamma`, and construction of the fixed inner Hessian and constraint patterns |
+| [certificates.hpp](src/certificates.hpp) and [anderson.hpp](src/anderson.hpp) | Box-aware infeasibility certificates and safeguarded Type-II Anderson acceleration |
+| [solver.hpp](include/pdnqp/solver.hpp) | Data model, all tuning parameters, warm starts, result codes, and original-space residuals |
+
+The CPU and CUDA builds compile the same inner and outer algorithms. Each inner trial evaluates one product with each of `H`, `B`, and `Bᵀ`. The solver reuses these products for the componentwise absolute interaction sums in (31) and the averaged KKT residuals. CUDA graphs handle the trial and its accept/reject decision, the current-versus-average stopping check, and the restart from either candidate. The restart graphs compute (26)–(27) on the device. The host reads small control records at check boundaries. Sparse structures and vector addresses persist across outer iterations. Penalty changes trigger rescaling of the stored numerical values. Applying `H` and `B` separately keeps the penalty-weighted normal matrix implicit.
+
+## Configuration and reproduction choices
+
+The settings in Appendix A, Table 3 are the defaults in `pdnqp::Settings`. The CLI can export a complete editable configuration and override individual values for a run.
+
+```sh
+./build/pdnqp-solve --defaults > baseline.cfg
+./build/pdnqp-solve examples/HS44.qp --config baseline.cfg --set abs_tol=1e-6 --set rel_tol=1e-6
+```
+
+Configuration entries are `name=value`, with optional `#` comments. Later options override earlier ones. The library accepts primal and multiplier starts in original coordinates through `pdnqp::Start`. The benchmark CLI starts both at zero. The JSON result reports solver-call seconds, status, original objective and residuals, gamma in outer-scaled coordinates, outer calls, accepted iterations, rejected trials and inner KKT passes.
+
+Windows PowerShell can write the configuration in the CLI's text encoding with `.\build\pdnqp-solve.exe --defaults | Set-Content -Encoding ascii baseline.cfg`.
+
+Section 3 leaves several numerical decisions open. The following choices are configurable and affect comparisons.
+
+- Outer objective scaling and initial penalty magnitude follow QPALM. The row growth multiplier is **1.1**, capped at **1e9**. The QPALM feasibility guard prevents penalty increases after primal feasibility is reached. If an inactive row would block growth across all active rows, the solver normalizes the split residuals by the largest active residual. [QPALM paper, §5](https://arxiv.org/pdf/2010.02653) · [QPALM outer implementation](https://github.com/Benny44/QPALM/blob/master/src/qpalm.c)
+- The inequality warm start is projected onto the multiplier sign cone. The outer stopping rule also checks projected complementarity on every inequality. For a strictly satisfied row this compares the magnitude of the negative multiplier and the relative slack. The smaller must satisfy the outer tolerance.
+- Gamma uses (11) on the scaled Hessian, with a deterministic Lanczos start and a default budget of 96 matrix products. Lack of Ritz stabilization triggers a Gershgorin lower bound. A positive shift extends (11) to convex inputs. A stabilized Ritz estimate is an estimate of the left edge of the spectrum.
+- The inner weight starts at 1. Restarts use the smoothing value 0.25 from (27). The three PDQP.jl restart thresholds are 0.2, 0.8, and 0.36. Candidate quality uses the larger scaled feasibility or stationarity residual from (23)–(24). Rejected trials halve both steps. The rejection cap is 24. One pass counts the three inner products at initialization or on an attempted trial. [PDQP.jl restart parameters](https://github.com/jinwen-yang/PDQP.jl/blob/135035a55348736b6748dd6511f974db7e615160/scripts/solve.jl)
+- The update (18) uses a finite-precision floor of 32 machine epsilons and, by default, one thousandth of the corresponding requested tolerance. Set `inner_floor_ratio=0` for the machine floor alone. The inner cap limits accepted iterations per outer call. An unfinished call continues with the same center, multipliers, steps and averaging history.
+- Anderson activates after the center is accepted, primal feasibility meets the final target, and penalties are stable. It regularizes the small Gram system, bounds the correction relative to the unaccelerated update, and projects inequality multipliers onto their sign cone. Set `anderson_memory=0` to disable it.
+- Certificates use the original box and an infinity-normalized direction. When a multiplier difference separates the finite bounds but misses stationarity on free columns, the port can refine it with matrix-free least squares. The default allows 32 refinement steps. For an equality system whose variables are all fixed or free, the first eligible projection has a larger budget of `certificate_affine_polish_steps=4096` to handle ill-conditioned free columns. Every refined direction must satisfy the original certificate tests. Set `certificate_polish_steps=0` to use raw iterate differences exclusively.
+
+## CUTEst benchmark
+
+The benchmark manifest records the per-instance dimensions, statuses, solver times and rounded objectives from Appendix D. The published standard target is **104 accepted KKT points, 2 primal-infeasible and 1 dual-infeasible case**, with a 10-second shifted geometric mean of **4.4 s**. At high accuracy the targets are **98 KKT, 2 PI, 1 DI, 6 failures**, and **44.3 s**. The authors used an 80 GB H100 and a Xeon Platinum 8481C. [Per-case targets](benchmarks/cutest107.csv) · [Paper, §4.1, Table 2 and Appendix D](https://arxiv.org/pdf/2609.19557)
+
+The supplied `benchmark-data/` directory has all 107 input models. They were decoded with CUTEst 2.7.0 and SIFDecode 3.1.1 using the default parameters of the pinned public SIF files, retaining fixed variables. Every model matches the published dimensions and has a provenance file with its SHA-256 digest. The paper lists dimensions and results without publishing hashes of its frozen matrices. [Pinned CUTEst SIF collection](https://github.com/ralna/SIF/tree/52453b216581d7801cabb6f892b5fce8ecff488a)
+
+The independent checker requires Python 3.11+, NumPy and SciPy. Run both published profiles on an H100 from the project root.
+
+```sh
+python benchmarks/run_cutest.py ./build-cuda/pdnqp-solve benchmark-data --backend cuda --output benchmark-results/h100
+```
+
+To regenerate inputs, use the study's QPALM `.mat` files or an installed PyCUTEst library. Specify optional SIF parameter overrides in a JSON dictionary keyed by case name. The exporter checks dimensions and writes a new digest. It shifts the right-hand sides by the value of each constraint at zero and converts ranged rows into two one-sided inequalities. The QPALM extraction omits additive objective constants when the source MAT file has no `f0` field. [QPALM extraction script](https://github.com/Benny44/QPALM/blob/master/simulations/cutest_set/load_cutest_and_save_mat.m) · [PyCUTEst](https://jfowkes.github.io/pycutest/_build/html/interface.html)
+
+```sh
+python benchmarks/export_cutest.py regenerated-data --pycutest
+python benchmarks/export_cutest.py regenerated-mat-data --mat-dir /path/to/nonconvexQPs
+```
+
+An alternative for machines without Fortran is the S2MPJ collection. The provided positional parameters select paper-sized instances for the supported families. The availability of a model and the dimensions of the resulting export are checked for every requested name. [S2MPJ model collection](https://github.com/GrattonToint/S2MPJ/tree/fea6a70048eaad28b13a08703ddbfdbf65cd9c30)
+
+```sh
+python benchmarks/export_cutest.py benchmark-data --s2mpj-dir /path/to/S2MPJ --parameters benchmarks/s2mpj_parameters.json --cases HS44 NASH NCVXQP1
+python benchmarks/run_cutest.py ./build/pdnqp-solve benchmark-data --backend cpu --cases HS44 NASH NCVXQP1
+```
+
+The runner independently recomputes (14)–(16) on the unscaled matrices and includes bound violations. It verifies PI/DI directions against the matrices, then compares the outcome with the published classification. For each profile it keeps external tolerances fixed, halves the internal tolerances down to 1/128, and records the first accepted call's time. Each failure receives 3600 s under the published protocol. `attempts.csv` preserves all retries and solver counters. `cases.csv` pairs accepted objectives, statuses and times with Appendix D. `summary.json` includes status counts, SGM10, the input-set digest and differences from the paper. A missing input stops a full-suite run. A named subset produces subset statistics.
+
+## Validation on this machine
+
+The CPU regression tests passed on an AMD Ryzen 7 5700X3D. Both the solver and tests compiled and linked with nvcc 12.8 for A100 (`sm_80`) and H100 (`sm_90`). This machine has a Radeon RX 7800 XT. CUDA numerical results and GPU throughput remain unverified. The following local CPU measurements are from the original solver release.
+
+| CPU run | Limit per attempt | Accepted at 1e-4 | Accepted at 1e-6 |
+| --- | ---: | ---: | ---: |
+| 13 selected cases | 3600 s | 13 of 13 | 13 of 13 |
+| All 107 cases | 5 s | 14 of 107 | 12 of 107 |
+
+The selected cases included 50,000-variable QPNBAND. At both tolerances the independent checker accepted ten stationary points, primal-infeasibility certificates for LINCONT and NASH, and a dual-infeasibility certificate for STATIC3. At high accuracy HS44 returned an objective of −14.99999645. The paper reports −13 at its stationary point. [Selected cases and objectives](benchmark-results/cpu-cutest/cases.csv)
+
+The five-second CPU profiles ran concurrently and measure coverage under a short deadline. In a separate standard-accuracy run with a 120-second cap, SOSQP1 and QPNBAND passed. A0ENDNDL and A2ENSNDL timed out. The full published comparison requires running the 3600-second profiles on the H100. [Standard diagnostic](benchmark-results/cpu-diagnostic-standard/cases.csv) · [High-accuracy diagnostic](benchmark-results/cpu-diagnostic-high/cases.csv) · [120-second run](benchmark-results/cpu-large/cases.csv)
+
+## Budgeted Pitt CRC experiment
+
+The version 2 Pitt CRC bundle uses the updated solver and the original set of 107 inputs. It runs both profiles on one 80 GB A100. The build, preflight, six pilots and all calibration attempts share the same 500-SU ceiling as version 1. The run guide includes the live cost check, submission command and incomplete-run scoring rules. [Pitt CRC experiment](benchmarks/crc/README.md)
+
+## Sparse input format
+
+The command-line input is whitespace-delimited ASCII. The header is `PDNQP1 n m n_equalities nnz_Q_upper nnz_A`. Next come the objective constant, the `n` linear costs, `n` lower and upper variable bounds, and the `m` right-hand sides, in that order. The remaining records are zero-based `row column value` triples, first for the upper triangle of the symmetric Hessian, then for the constraint matrix. Use `-inf` and `inf` for unbounded variables. The first rows are equalities and all remaining rows use `A x >= b`. The objective is `constant + cᵀx + 0.5 xᵀQx`. [Runnable HS44 example](examples/HS44.qp) · [Official HS44 definition](https://github.com/ralna/SIF/blob/master/HS44.SIF)

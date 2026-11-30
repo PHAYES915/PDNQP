@@ -1,0 +1,7 @@
+{
+  "problem": "STNQP1",
+  "source": "CUTEst 2.7.0 / SIFDecode 3.1.1 / https://github.com/ralna/SIF/blob/52453b216581d7801cabb6f892b5fce8ecff488a/STNQP1.SIF / default SIF parameters",
+  "n": 8193,
+  "m": 4095,
+  "sha256": "8197210d93ffc23170e6866411667e433eb78df74549e3bb1514b4d202c1ae91"
+}

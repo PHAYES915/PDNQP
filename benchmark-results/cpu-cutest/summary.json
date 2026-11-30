@@ -1,0 +1,34 @@
+{
+  "backend": "cpu",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "processor": "AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD",
+  "time_limit": 3600,
+  "solver_sha256": "8bfd0afe589c7a1e89b0c6c36dcf913cd800a26e3e5f118e02b165f8483042dd",
+  "config_sha256": null,
+  "profiles": {
+    "standard": {
+      "cases": 13,
+      "counts": {
+        "KKT": 10,
+        "PI": 2,
+        "DI": 1
+      },
+      "successes": 13,
+      "sgm10_seconds": 0.3301532808167792,
+      "differing_statuses": []
+    },
+    "high": {
+      "cases": 13,
+      "counts": {
+        "KKT": 10,
+        "PI": 2,
+        "DI": 1
+      },
+      "successes": 13,
+      "sgm10_seconds": 0.549778746702539,
+      "differing_statuses": []
+    }
+  },
+  "scope": "subset",
+  "model_set_sha256": "53961d0e645c3f9826e7167f6b36654b75cf07527973650d63c00ca7c860145e"
+}

@@ -1,0 +1,171 @@
+#include "pdnqp/solver.hpp"
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <string>
+
+namespace {
+using pdnqp::Settings;
+const std::map<std::string, double Settings::*> real_options{
+    {"abs_tol", &Settings::abs_tol},
+    {"rel_tol", &Settings::rel_tol},
+    {"time_limit", &Settings::time_limit},
+    {"kkt_pass_limit", &Settings::kkt_pass_limit},
+    {"inner_abs", &Settings::inner_abs},
+    {"inner_rel", &Settings::inner_rel},
+    {"center_abs", &Settings::center_abs},
+    {"center_rel", &Settings::center_rel},
+    {"sigma_init", &Settings::sigma_init},
+    {"penalty_threshold", &Settings::penalty_threshold},
+    {"gamma_margin", &Settings::gamma_margin},
+    {"inner_rate_min", &Settings::inner_rate_min},
+    {"inner_rate_max", &Settings::inner_rate_max},
+    {"center_rate", &Settings::center_rate},
+    {"step_safety", &Settings::step_safety},
+    {"weight_smoothing", &Settings::weight_smoothing},
+    {"penalty_growth", &Settings::penalty_growth},
+    {"penalty_cap", &Settings::penalty_cap},
+    {"inner_floor_ratio", &Settings::inner_floor_ratio},
+    {"step_shrink", &Settings::step_shrink},
+    {"initial_weight", &Settings::initial_weight},
+    {"restart_sufficient", &Settings::restart_sufficient},
+    {"restart_necessary", &Settings::restart_necessary},
+    {"restart_fraction", &Settings::restart_fraction},
+    {"certificate_tol", &Settings::certificate_tol},
+    {"anderson_ridge", &Settings::anderson_ridge},
+    {"anderson_max_gain", &Settings::anderson_max_gain}};
+const std::map<std::string, int Settings::*> int_options{
+    {"certificate_polish_steps", &Settings::certificate_polish_steps},
+    {"certificate_affine_polish_steps", &Settings::certificate_affine_polish_steps},
+    {"outer_limit", &Settings::outer_limit},
+    {"inner_limit", &Settings::inner_limit},
+    {"anderson_memory", &Settings::anderson_memory},
+    {"ruiz_sweeps", &Settings::ruiz_sweeps},
+    {"rejection_limit", &Settings::rejection_limit},
+    {"check_interval", &Settings::check_interval},
+    {"lanczos_steps", &Settings::lanczos_steps}};
+std::string trim(const std::string& s) {
+    auto left = s.find_first_not_of(" \t\r\n");
+    return left == std::string::npos ? "" : s.substr(left, s.find_last_not_of(" \t\r\n") - left + 1);
+}
+void set(Settings& s, const std::string& line) {
+    auto pos = line.find('=');
+    if (pos == std::string::npos)
+        throw std::runtime_error("expected name=value: " + line);
+    auto key = trim(line.substr(0, pos)), val = trim(line.substr(pos + 1));
+    std::size_t used = 0;
+    if (auto p = real_options.find(key); p != real_options.end())
+        s.*(p->second) = std::stod(val, &used);
+    else if (auto p = int_options.find(key); p != int_options.end())
+        s.*(p->second) = std::stoi(val, &used);
+    else
+        throw std::runtime_error("unknown parameter: " + key);
+    if (used != val.size())
+        throw std::runtime_error("invalid value for " + key);
+}
+void config(Settings& s, const std::string& path) {
+    std::ifstream f(path);
+    if (!f)
+        throw std::runtime_error("cannot open settings file: " + path);
+    std::string line;
+    while (std::getline(f, line)) {
+        auto setting = trim(line.substr(0, line.find('#')));
+        if (!setting.empty())
+            set(s, setting);
+    }
+}
+void number(std::ostream& out, double x) {
+    if (std::isfinite(x))
+        out << x;
+    else
+        out << "null";
+}
+void array(std::ostream& out, const pdnqp::Vector& values) {
+    out << '[';
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i)
+            out << ',';
+        number(out, values[i]);
+    }
+    out << ']';
+}
+} // namespace
+int main(int argc, char** argv) {
+    try {
+        Settings settings;
+        if (argc == 2 && std::string(argv[1]) == "--defaults") {
+            for (const auto& [key, field] : real_options)
+                std::cout << key << '=' << settings.*field << '\n';
+            for (const auto& [key, field] : int_options)
+                std::cout << key << '=' << settings.*field << '\n';
+            return 0;
+        }
+        if (argc < 2 || std::string(argv[1]) == "--help") {
+            std::cout << "pdnqp-solve MODEL [--backend cpu|cuda] [--config FILE] [--set name=value] "
+                         "[--solution FILE]\n"
+                         "pdnqp-solve --defaults\n";
+            return argc < 2 ? 2 : 0;
+        }
+#ifdef PDNQP_HAS_CUDA
+        auto backend = pdnqp::Backend::cuda;
+#else
+        auto backend = pdnqp::Backend::cpu;
+#endif
+        std::string solution;
+        for (int i = 2; i < argc; ++i) {
+            std::string option = argv[i];
+            if (++i >= argc)
+                throw std::runtime_error("missing value for " + option);
+            std::string value = argv[i];
+            if (option == "--config")
+                config(settings, value);
+            else if (option == "--set")
+                set(settings, value);
+            else if (option == "--solution")
+                solution = value;
+            else if (option == "--backend" && value == "cpu")
+                backend = pdnqp::Backend::cpu;
+            else if (option == "--backend" && value == "cuda")
+                backend = pdnqp::Backend::cuda;
+            else
+                throw std::runtime_error("invalid option: " + option + " " + value);
+        }
+        auto p = pdnqp::read_problem(argv[1]);
+        auto r = pdnqp::solve(p, settings, backend);
+        if (!solution.empty()) {
+            std::ofstream file(solution);
+            file.exceptions(std::ios::failbit | std::ios::badbit);
+            file << std::setprecision(17) << "{\"x\":";
+            array(file, r.x);
+            file << ",\"lambda\":";
+            array(file, r.lambda);
+            file << ",\"certificate\":";
+            array(file, r.certificate);
+            file << "}\n";
+        }
+        std::cout << std::setprecision(17) << "{\"status\":\"" << name(r.status) << "\",\"backend\":\""
+                  << (backend == pdnqp::Backend::cpu ? "cpu" : "cuda") << "\",\"seconds\":" << r.seconds
+                  << ",\"outer_calls\":" << r.outer_calls << ",\"inner_iterations\":" << r.inner_iterations
+                  << ",\"rejected_steps\":" << r.rejected_steps << ",\"kkt_passes\":" << r.kkt_passes
+                  << ",\"objective\":";
+        number(std::cout, r.objective);
+        std::cout << ",\"gamma\":";
+        number(std::cout, r.gamma);
+        std::cout << ",\"primal\":";
+        number(std::cout, r.residuals.primal);
+        std::cout << ",\"stationarity\":";
+        number(std::cout, r.residuals.stationarity);
+        std::cout << ",\"primal_scale\":";
+        number(std::cout, r.residuals.primal_scale);
+        std::cout << ",\"dual_scale\":";
+        number(std::cout, r.residuals.dual_scale);
+        std::cout << "}\n";
+        return 0; // Valid solver outcomes are carried in the machine-readable status.
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 2;
+    }
+}

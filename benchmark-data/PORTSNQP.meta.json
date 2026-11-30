@@ -1,0 +1,7 @@
+{
+  "problem": "PORTSNQP",
+  "source": "CUTEst 2.7.0 / SIFDecode 3.1.1 / https://github.com/ralna/SIF/blob/52453b216581d7801cabb6f892b5fce8ecff488a/PORTSNQP.SIF / default SIF parameters",
+  "n": 10,
+  "m": 2,
+  "sha256": "a975a3b1bb557d24061533e9a93c4219194294411302655aed5e1ab5324c6fc0"
+}

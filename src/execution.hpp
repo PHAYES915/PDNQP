@@ -1,0 +1,206 @@
+#pragma once
+#include "pdnqp/solver.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <utility>
+#ifdef __CUDACC__
+#include <cuda_runtime.h>
+#define PD_HD __host__ __device__
+#else
+#define PD_HD
+#endif
+
+namespace pdnqp {
+PD_HD inline double absolute(double x) {
+    return x < 0 ? -x : x;
+}
+PD_HD inline double maximum(double a, double b) {
+    return a < b ? b : a;
+}
+PD_HD inline double minimum(double a, double b) {
+    return a > b ? b : a;
+}
+PD_HD inline bool finite(double x) {
+    return x >= -1.7976931348623157e308 && x <= 1.7976931348623157e308;
+}
+PD_HD inline double clip(double x, double lower, double upper) {
+    return minimum(maximum(x, lower), upper);
+}
+PD_HD inline double square(double x) {
+    return x * x;
+}
+
+template <int N, bool IsMax> struct Statistics {
+    double v[N];
+    PD_HD void merge(Statistics other) {
+        for (int i = 0; i < N; ++i) {
+            if constexpr (IsMax)
+                v[i] = (!finite(v[i]) || !finite(other.v[i])) ? infinity : maximum(v[i], other.v[i]);
+            else
+                v[i] += other.v[i];
+        }
+    }
+    static constexpr int width = N;
+};
+template <int N> using Maxima = Statistics<N, true>;
+template <int N> using Sums = Statistics<N, false>;
+
+struct Csr {
+    int rows, columns;
+    const int *offsets, *indices;
+    double* values;
+    void* plan = nullptr; // cuSPARSE descriptors and persistent SpMV workspace.
+};
+using Graph = std::function<void()>;
+
+struct Cpu {
+    void* allocate(std::size_t bytes) { return ::operator new(bytes); }
+    void release(void* p) { ::operator delete(p); }
+    void upload(void* to, const void* from, std::size_t bytes) {
+        if (bytes)
+            std::memcpy(to, from, bytes);
+    }
+    void download(void* to, const void* from, std::size_t bytes) { upload(to, from, bytes); }
+    void attach(Csr&) {}
+    template <class F> void each(int size, F f) {
+        for (int i = 0; i < size; ++i)
+            f(i);
+    }
+    template <class R, class F> void reduce(int n, R* result, F f) {
+        R value{};
+        for (int i = 0; i < n; ++i)
+            value.merge(f(i));
+        *result = value;
+    }
+    void multiply(Csr matrix, const double* x, double* y) {
+        for (int i = 0; i < matrix.rows; ++i) {
+            double sum = 0;
+            for (int k = matrix.offsets[i]; k < matrix.offsets[i + 1]; ++k)
+                sum += matrix.values[k] * x[matrix.indices[k]];
+            y[i] = sum;
+        }
+    }
+    Graph capture(Graph sequence) { return sequence; }
+};
+
+#ifdef __CUDACC__
+namespace gpu {
+constexpr int threads = 256, max_blocks = 1024;
+void check(cudaError_t code);
+template <class F> __global__ void map_kernel(int n, F f) {
+    for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        f(int(i));
+}
+template <class R> __device__ R warp_reduce(R value) {
+    for (int step = 16; step; step /= 2) {
+        R other;
+        for (int j = 0; j < R::width; ++j)
+            other.v[j] = __shfl_down_sync(0xffffffffu, value.v[j], step);
+        value.merge(other);
+    }
+    return value;
+}
+template <class R, class F> __global__ void reduce_kernel(int n, R* output, F f) {
+    __shared__ R warps[threads / 32];
+    R value{};
+    for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        value.merge(f(int(i)));
+    value = warp_reduce(value);
+    if ((threadIdx.x & 31) == 0)
+        warps[threadIdx.x / 32] = value;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        value = threadIdx.x < threads / 32 ? warps[threadIdx.x] : R{};
+        value = warp_reduce(value);
+        if (threadIdx.x == 0)
+            output[blockIdx.x] = value;
+    }
+}
+inline int blocks(int n) {
+    return std::max(1, std::min(max_blocks, int((std::int64_t(n) + threads - 1) / threads)));
+}
+} // namespace gpu
+
+class Cuda {
+  public:
+    Cuda();
+    ~Cuda();
+    Cuda(const Cuda&) = delete;
+    void* allocate(std::size_t);
+    void release(void*);
+    void upload(void*, const void*, std::size_t);
+    void download(void*, const void*, std::size_t);
+    void attach(Csr&);
+    void multiply(Csr, const double*, double*);
+    Graph capture(Graph);
+    template <class F> void each(int n, F f) {
+        if (n)
+            gpu::map_kernel<<<gpu::blocks(n), gpu::threads, 0, stream>>>(n, f);
+    }
+    template <class R, class F> void reduce(int n, R* result, F f) {
+        static_assert(R::width <= 8);
+        int blocks = gpu::blocks(n);
+        auto partial = static_cast<R*>(scratch);
+        gpu::reduce_kernel<<<blocks, gpu::threads, 0, stream>>>(n, blocks == 1 ? result : partial, f);
+        if (blocks > 1)
+            gpu::reduce_kernel<<<1, gpu::threads, 0, stream>>>(blocks, result,
+                                                               [=] __device__(int i) { return partial[i]; });
+    }
+
+  private:
+    struct Plans;
+    std::unique_ptr<Plans> plans;
+    cudaStream_t stream{};
+    void* scratch{};
+};
+#endif
+
+// Addresses stay fixed for the lifetime of a solve, including graph replays.
+template <class B> class Arena {
+  public:
+    explicit Arena(B& device) : device(device) {}
+    ~Arena() {
+        for (auto p : allocations)
+            device.release(p);
+    }
+    Arena(const Arena&) = delete;
+    template <class T = double> T* make(std::size_t count) {
+        void* p = device.allocate(std::max<std::size_t>(1, count) * sizeof(T));
+        try {
+            allocations.push_back(p);
+        } catch (...) {
+            device.release(p);
+            throw;
+        }
+        return static_cast<T*>(p);
+    }
+    template <class T> T* put(const std::vector<T>& v) {
+        T* p = make<T>(v.size());
+        device.upload(p, v.data(), v.size() * sizeof(T));
+        return p;
+    }
+    Csr matrix(const SparseMatrix& m) {
+        Csr csr{m.rows, m.columns, put(m.offsets), put(m.indices), put(m.values)};
+        device.attach(csr);
+        return csr;
+    }
+    B& device;
+
+  private:
+    std::vector<void*> allocations;
+};
+template <class B, class T> T read_scalar(B& d, const T* location) {
+    T value;
+    d.download(&value, location, sizeof(T));
+    return value;
+}
+template <class B> void copy(B& d, int n, const double* source, double* dest) {
+    d.each(n, [=] PD_HD(int i) { dest[i] = source[i]; });
+}
+template <class B> void fill(B& d, int n, double* dest, double value) {
+    d.each(n, [=] PD_HD(int i) { dest[i] = value; });
+}
+} // namespace pdnqp

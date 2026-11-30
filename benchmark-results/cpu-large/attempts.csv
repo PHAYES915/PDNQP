@@ -1,0 +1,5 @@
+problem,profile,attempt,internal_tol,seconds,status,outcome,primal,stationarity,objective
+A0ENDNDL,standard,1,0.0001,120.0447228,time_limit,F,,,
+A2ENSNDL,standard,1,0.0001,120.0497603,time_limit,F,,,
+SOSQP1,standard,1,0.0001,1.533941,stationary,KKT,0.2245694081284455,0.0001362603157097793,-0.2245694081232375
+QPNBAND,standard,1,0.0001,3.0065051,stationary,KKT,0.0,3.2121763027248562e-09,-249997.25

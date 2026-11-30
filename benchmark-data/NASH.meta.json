@@ -1,0 +1,7 @@
+{
+  "problem": "NASH",
+  "source": "CUTEst 2.7.0 / SIFDecode 3.1.1 / https://github.com/ralna/SIF/blob/52453b216581d7801cabb6f892b5fce8ecff488a/NASH.SIF / default SIF parameters",
+  "n": 72,
+  "m": 24,
+  "sha256": "2e15813c5aa87065026a9feecca48e0dfeda97b0cf7bd32a9a56dc80c65f5ae1"
+}

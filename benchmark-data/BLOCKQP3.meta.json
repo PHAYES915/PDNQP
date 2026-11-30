@@ -1,0 +1,7 @@
+{
+  "problem": "BLOCKQP3",
+  "source": "CUTEst 2.7.0 / SIFDecode 3.1.1 / https://github.com/ralna/SIF/blob/52453b216581d7801cabb6f892b5fce8ecff488a/BLOCKQP3.SIF / default SIF parameters",
+  "n": 10010,
+  "m": 5001,
+  "sha256": "9b5c6b0428611757d2c19610f83bb70b4f285f2c599482f48967ade5d0aee41b"
+}

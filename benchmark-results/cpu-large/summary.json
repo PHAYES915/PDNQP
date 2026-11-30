@@ -1,0 +1,25 @@
+{
+  "backend": "cpu",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "processor": "AMD64 Family 25 Model 33 Stepping 2, AuthenticAMD",
+  "time_limit": 120.0,
+  "solver_sha256": "0aa8660ba110745d04df7235c83248cba114d3f0d20a3d76a54c23faff80f7d5",
+  "config_sha256": null,
+  "profiles": {
+    "standard": {
+      "cases": 4,
+      "counts": {
+        "F": 2,
+        "KKT": 2
+      },
+      "successes": 2,
+      "sgm10_seconds": 29.90306553312701,
+      "differing_statuses": [
+        "A0ENDNDL",
+        "A2ENSNDL"
+      ]
+    }
+  },
+  "scope": "subset",
+  "model_set_sha256": "2f3cc1a01e0c6962a0ef6acc09f042fbeeec8a3c26ce68762d62ff0dc2e3ab49"
+}

@@ -1,0 +1,7 @@
+{
+  "problem": "MPC9",
+  "source": "CUTEst 2.7.0 / SIFDecode 3.1.1 / https://github.com/ralna/SIF/blob/52453b216581d7801cabb6f892b5fce8ecff488a/MPC9.SIF / default SIF parameters",
+  "n": 1530,
+  "m": 2351,
+  "sha256": "12118fa8f1f5406ed0dc7c360714bd875d0d1f246bfa75a65c8f18836f4d649b"
+}

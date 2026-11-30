@@ -1,0 +1,5 @@
+profile,problem,outcome,paper_outcome,seconds,paper_seconds,objective,paper_objective,attempt,internal_tol
+standard,A0ENDNDL,F,KKT,120.0,1.8e+00,,0.0e+00,1,0.0001
+standard,A2ENSNDL,F,KKT,120.0,7.8e-01,,1.3e-04,1,0.0001
+standard,SOSQP1,KKT,KKT,1.533941,1.4e-01,-0.2245694081232375,2.4e-05,1,0.0001
+standard,QPNBAND,KKT,KKT,3.0065051,3.7e-01,-249997.25,-2.5e+05,1,0.0001

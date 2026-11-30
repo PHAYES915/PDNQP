@@ -1,0 +1,7 @@
+{
+  "problem": "MPC3",
+  "source": "CUTEst 2.7.0 / SIFDecode 3.1.1 / https://github.com/ralna/SIF/blob/52453b216581d7801cabb6f892b5fce8ecff488a/MPC3.SIF / default SIF parameters",
+  "n": 1530,
+  "m": 2351,
+  "sha256": "5dd3e4020016aca745b2bc9712fc6f9da352b1f5e0f659a61f50ad44b2563864"
+}

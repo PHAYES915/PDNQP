@@ -1,0 +1,7 @@
+{
+  "problem": "A2NSDSSL",
+  "source": "CUTEst 2.7.0 / SIFDecode 3.1.1 / https://github.com/ralna/SIF/blob/52453b216581d7801cabb6f892b5fce8ecff488a/A2NSDSSL.SIF / default SIF parameters",
+  "n": 60012,
+  "m": 20004,
+  "sha256": "f4ebd7323fa402b796473e8b0468bd8ce3dcc3a0a9d168653dd5f279d8379d2a"
+}
