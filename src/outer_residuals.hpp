@@ -1,0 +1,81 @@
+#pragma once
+#include "execution.hpp"
+
+namespace pdnqp {
+
+struct OuterPoint {
+    int variables, rows, equalities;
+    double shift;
+    const double *x, *lambda, *ax, *qx, *atl, *c, *b, *lower, *upper;
+    const double *center, *split_residual;
+    const int* active;
+
+    // Section 3.2.2, (14)-(16). The outer controller uses scaled coordinates.
+    PD_HD Maxima<8> operator()(int i) const {
+        double primal = 0, primal_scale = 1, dual = 0, dual_scale = 1, proximal = 0;
+        double split = 0, active_split = 0, complementarity = 0;
+        if (i < rows) {
+            double slack = ax[i] - b[i];
+            primal = i < equalities ? absolute(slack) : maximum(0, -slack);
+            primal_scale = maximum(1, maximum(absolute(ax[i]), absolute(b[i])));
+            split = absolute(split_residual[i]);
+            active_split = active[i] ? split : 0;
+            // A slack inequality can retain a multiplier after an inexact solve.
+            if (i >= equalities && slack > 0 && lambda[i] < 0)
+                complementarity = minimum(-lambda[i], slack / primal_scale);
+        }
+        if (i < variables) {
+            dual = absolute(x[i] - clip(x[i] - qx[i] - c[i] - atl[i], lower[i], upper[i]));
+            dual_scale = maximum(1, maximum(absolute(qx[i]), maximum(absolute(c[i]), absolute(atl[i]))));
+            proximal = shift * absolute(x[i] - center[i]);
+        }
+        return {{primal, primal_scale, dual, dual_scale, proximal, split, active_split, complementarity}};
+    }
+};
+
+struct OriginalCoordinates {
+    const double *column, *inverse_row, *inverse_gradient, *c, *b, *lower, *upper;
+    const double *fixed_gradient, *fixed_image;
+    double linear_cost_norm;
+
+    // Section 4.1. Reuse Ax, Qx and A'lambda by undoing the maps in (12).
+    // Fixed columns contribute a constant to each row and free gradient.
+    // The missing fixed gradient rows can only increase the dual scale.
+    PD_HD Maxima<4> residuals(const OuterPoint& point, int i) const {
+        double primal = 0, primal_scale = 1, dual = 0, dual_scale = linear_cost_norm;
+        if (i < point.rows) {
+            double ax = point.ax[i] * inverse_row[i];
+            if (fixed_image)
+                ax += fixed_image[i];
+            double slack = ax - b[i];
+            primal = i < point.equalities ? absolute(slack) : maximum(0, -slack);
+            primal_scale = finite(ax) ? maximum(1, maximum(absolute(ax), absolute(b[i]))) : infinity;
+        }
+        if (i < point.variables) {
+            double x = column[i] * point.x[i];
+            double qx = point.qx[i] * inverse_gradient[i];
+            if (fixed_gradient)
+                qx += fixed_gradient[i];
+            double atl = point.atl[i] * inverse_gradient[i];
+            primal = maximum(primal, maximum(lower[i] - x, x - upper[i]));
+            dual = absolute(x - clip(x - qx - c[i] - atl, lower[i], upper[i]));
+            dual_scale = finite(x) && finite(qx) && finite(atl)
+                             ? maximum(dual_scale, maximum(absolute(qx), absolute(atl)))
+                             : infinity;
+        }
+        return {{primal, primal_scale, dual, dual_scale}};
+    }
+};
+
+struct OuterAndOriginalResiduals {
+    OuterPoint point;
+    OriginalCoordinates coordinates;
+
+    PD_HD Maxima<12> operator()(int i) const {
+        auto scaled = point(i);
+        auto original = coordinates.residuals(point, i);
+        return {{scaled.v[0], scaled.v[1], scaled.v[2], scaled.v[3], scaled.v[4], scaled.v[5], scaled.v[6],
+                 scaled.v[7], original.v[0], original.v[1], original.v[2], original.v[3]}};
+    }
+};
+} // namespace pdnqp

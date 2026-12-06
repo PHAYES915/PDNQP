@@ -1,13 +1,19 @@
 #include "inner_solver.hpp"
 #include <cmath>
+#include <type_traits>
 
 namespace pdnqp {
 namespace {
-PD_HD double row_max(Csr a, int i) {
-    double norm = 0;
-    for (int k = a.offsets[i]; k < a.offsets[i + 1]; ++k)
-        norm = maximum(norm, absolute(a.values[k]));
-    return norm;
+constexpr int warp_row_threshold = 128;
+
+template <class Offsets> PD_HD bool long_scaling_row(Offsets h, Offsets bt, Offsets b, int m, int i) {
+    return h[i + 1] - h[i] >= warp_row_threshold || bt[i + 1] - bt[i] >= warp_row_threshold ||
+           (i < m && b[i + 1] - b[i] >= warp_row_threshold);
+}
+
+PD_HD inline double scaled_hessian_entry(const InnerData& a, const double* sigma, int row, int k) {
+    double h = row < a.residual ? a.base_H[k] : sigma[row - a.residual];
+    return h * (a.column[row] * a.column[a.H.indices[k]]);
 }
 PD_HD inline void commit_component(double& current, double& mean, double trial, double alpha) {
     current = trial;
@@ -38,9 +44,22 @@ InnerSolver<B>::InnerSolver(Arena<B>& mem, const Problem& p, double shift, const
     a.eq = p.equalities;
     a.residual = a.n + a.m - a.eq;
     a.size = a.residual + a.m;
-    a.H = mem.matrix(hessian);
-    a.B = mem.matrix(rows);
-    a.Bt = mem.matrix(cols);
+    a.H = mem.matrix(hessian, true, s.short_row_spmv);
+    a.B = mem.matrix(rows, true, s.short_row_spmv);
+    a.Bt = mem.matrix(cols, true, s.short_row_spmv);
+#ifdef __CUDACC__
+    if constexpr (std::is_same_v<B, Cuda>) {
+        // The sparsity pattern persists through penalty updates. List the long
+        // rows once so each sweep can give them a full warp.
+        std::vector<int> rows_for_warps;
+        for (int i = 0; i < a.size; ++i)
+            if (long_scaling_row(hessian.offsets.data(), cols.offsets.data(), rows.offsets.data(), a.m, i))
+                rows_for_warps.push_back(i);
+        long_row_count = int(rows_for_warps.size());
+        if (long_row_count)
+            long_rows = mem.put(rows_for_warps);
+    }
+#endif
     a.base_H = mem.put(hessian.values);
     a.base_B = mem.put(rows.values);
     a.base_Bt = mem.put(cols.values);
@@ -69,21 +88,38 @@ InnerSolver<B>::InnerSolver(Arena<B>& mem, const Problem& p, double shift, const
     movement = mem.template make<Sums<2>>(1);
 }
 
+template <class B> template <class F> void InnerSolver<B>::for_scaling_rows(F operation) {
+    const auto a = data;
+#ifdef __CUDACC__
+    if constexpr (std::is_same_v<B, Cuda>) {
+        if (long_row_count) {
+            device.each(a.size, [=] __device__(int i) {
+                if (!long_scaling_row(a.H.offsets, a.Bt.offsets, a.B.offsets, a.m, i))
+                    operation(i, 0, 1);
+            });
+            const auto rows = long_rows;
+            device.each_warp(long_row_count,
+                             [=] __device__(int j, int lane) { operation(rows[j], lane, 32); });
+            return;
+        }
+    }
+#endif
+    device.each(a.size, [=] PD_HD(int i) { operation(i, 0, 1); });
+}
+
 template <class B> void InnerSolver<B>::materialize(const double* sigma) {
     const auto a = data;
     // Section 3.4. Scale numerical values in place. No CSR index, descriptor,
     // graph, or transpose is reconstructed when penalties change.
-    device.each(a.size, [=] PD_HD(int i) {
-        for (int k = a.H.offsets[i]; k < a.H.offsets[i + 1]; ++k) {
-            double h = i < a.residual ? a.base_H[k] : sigma[i - a.residual];
-            a.H.values[k] = h * (a.column[i] * a.column[a.H.indices[k]]);
-        }
-        for (int k = a.Bt.offsets[i]; k < a.Bt.offsets[i + 1]; ++k)
+    for_scaling_rows([=] PD_HD(int i, int lane, int stride) {
+        for (auto k = std::int64_t(a.H.offsets[i]) + lane; k < a.H.offsets[i + 1]; k += stride)
+            a.H.values[k] = scaled_hessian_entry(a, sigma, i, k);
+        for (auto k = std::int64_t(a.Bt.offsets[i]) + lane; k < a.Bt.offsets[i + 1]; k += stride)
             a.Bt.values[k] = a.base_Bt[k] * (a.column[i] * a.row[a.Bt.indices[k]]);
-    });
-    device.each(a.m, [=] PD_HD(int i) {
-        for (int k = a.B.offsets[i]; k < a.B.offsets[i + 1]; ++k)
-            a.B.values[k] = a.base_B[k] * (a.row[i] * a.column[a.B.indices[k]]);
+        if (i < a.m) {
+            for (auto k = std::int64_t(a.B.offsets[i]) + lane; k < a.B.offsets[i + 1]; k += stride)
+                a.B.values[k] = a.base_B[k] * (a.row[i] * a.column[a.B.indices[k]]);
+        }
     });
 }
 template <class B> void InnerSolver<B>::equilibrate(const double* sigma) {
@@ -92,20 +128,48 @@ template <class B> void InnerSolver<B>::equilibrate(const double* sigma) {
     device.each(a.size,
                 [=] PD_HD(int i) { a.column[i] = i < a.residual ? 1 : 1 / sqrt(sigma[i - a.residual]); });
     fill(device, a.m, a.row, 1);
-    materialize(sigma);
     for (int sweep = 0; sweep < settings.ruiz_sweeps; ++sweep) {
+        // Measure both sides against the same factors. Reuse the mass buffers
+        // for norms and write the numerical CSR values only after the last sweep.
+        for_scaling_rows([=] PD_HD(int i, int lane, int stride) {
+            double column_norm = 0;
+            for (auto k = std::int64_t(a.H.offsets[i]) + lane; k < a.H.offsets[i + 1]; k += stride)
+                column_norm = maximum(column_norm, absolute(scaled_hessian_entry(a, sigma, i, k)));
+            for (auto k = std::int64_t(a.Bt.offsets[i]) + lane; k < a.Bt.offsets[i + 1]; k += stride) {
+                double value = a.base_Bt[k] * (a.column[i] * a.row[a.Bt.indices[k]]);
+                column_norm = maximum(column_norm, absolute(value));
+            }
+            double row_norm = 0;
+            if (i < a.m) {
+                for (auto k = std::int64_t(a.B.offsets[i]) + lane; k < a.B.offsets[i + 1]; k += stride) {
+                    double value = a.base_B[k] * (a.row[i] * a.column[a.B.indices[k]]);
+                    row_norm = maximum(row_norm, absolute(value));
+                }
+            }
+#ifdef __CUDA_ARCH__
+            if (stride == 32) {
+                // Maxima can be reduced in any order. The mass sums below
+                // still traverse entries in CSR order.
+                for (int step = 16; step > 0; step /= 2) {
+                    column_norm = maximum(column_norm, __shfl_down_sync(0xffffffffu, column_norm, step));
+                    row_norm = maximum(row_norm, __shfl_down_sync(0xffffffffu, row_norm, step));
+                }
+            }
+#endif
+            if (lane == 0) {
+                a.primal_mass[i] = column_norm;
+                if (i < a.m)
+                    a.dual_mass[i] = row_norm;
+            }
+        });
         device.each(a.size, [=] PD_HD(int i) {
-            double norm = maximum(row_max(a.H, i), row_max(a.Bt, i));
-            if (norm > 0)
-                a.column[i] /= sqrt(norm);
+            if (a.primal_mass[i] > 0)
+                a.column[i] /= sqrt(a.primal_mass[i]);
+            if (i < a.m && a.dual_mass[i] > 0)
+                a.row[i] /= sqrt(a.dual_mass[i]);
         });
-        device.each(a.m, [=] PD_HD(int i) {
-            double norm = row_max(a.B, i);
-            if (norm > 0)
-                a.row[i] /= sqrt(norm);
-        });
-        materialize(sigma);
     }
+    materialize(sigma);
     // Section 3.3.5, (28a,b). H is symmetric so its CSR row is also its column.
     device.each(a.size, [=] PD_HD(int i) {
         double h_norm = 0, b_norm = 0, weighted = 0;
@@ -170,10 +234,13 @@ void InnerSolver<B>::start(const double* x, const double* ax, const double* cent
     TrialControl initial{settings.initial_weight, 1, 1, 0, 0, 0, 0, 0, 0};
     // Algorithm 4 takes an initial positive weight. It is configurable because
     // the residual-QP linear cost contains outer multipliers and changes at every call.
-    device.upload(control, &initial, sizeof(initial));
+    auto state = control;
+    device.each(1, [=] PD_HD(int) { *state = initial; });
     if (!trial_graph) {
         trial_graph = device.capture([this] { trial(); });
-        check_graph = device.capture([this] { check_points(); });
+        check_graph = device.capture([this] { check_points(true); });
+        if (settings.stop_check_interval > 0 && settings.stop_check_interval < settings.check_interval)
+            stop_graph = device.capture([this] { check_points(false); });
         restart_graph[0] = device.capture([this] { restart(current); });
         restart_graph[1] = device.capture([this] { restart(averaged); });
     }
@@ -203,12 +270,23 @@ template <class B> void InnerSolver<B>::trial() {
         next.w[i] = clip(p.w[i] - tau * grad, a.lower[i], a.upper[i]);
     });
     device.multiply(a.H, next.w, next.Hw);
-    device.multiply(a.B, next.w, next.Bw);
-    device.each(a.m, [=] PD_HD(int i) {
+    auto update_dual = [=] PD_HD(int i, double next_Bw) {
         double beta = double(state->epoch) / (state->epoch + 1);
         double eta = safety * state->step_factor * state->weight / a.dual_mass[i];
-        next.y[i] = p.y[i] + eta * (a.rhs[i] - next.Bw[i] - beta * (next.Bw[i] - p.Bw[i]));
-    });
+        next.y[i] = p.y[i] + eta * (a.rhs[i] - next_Bw - beta * (next_Bw - p.Bw[i]));
+    };
+    bool fused = false;
+#ifdef __CUDACC__
+    if constexpr (std::is_same_v<B, Cuda>) {
+        fused = settings.fuse_short_row_dual && a.B.short_rows;
+        if (fused)
+            device.multiply_short_rows(a.B, next.w, next.Bw, update_dual);
+    }
+#endif
+    if (!fused) {
+        device.multiply(a.B, next.w, next.Bw);
+        device.each(a.m, [=] PD_HD(int i) { update_dual(i, next.Bw[i]); });
+    }
     device.multiply(a.Bt, next.y, next.Bty);
     device.reduce(a.size, terms, [=] PD_HD(int i) {
         double dw = next.w[i] - p.w[i];
@@ -267,7 +345,7 @@ template <class B> void InnerSolver<B>::set_point(Point from, Point to) {
         }
     });
 }
-template <class B> void InnerSolver<B>::check_points() {
+template <class B> void InnerSolver<B>::check_points(bool allow_restart) {
     auto a = data;
     auto cur = current, avg = averaged;
     auto measured = &metrics->candidates;
@@ -302,6 +380,10 @@ template <class B> void InnerSolver<B>::check_points() {
         if (passes[0] || passes[1]) {
             result->best = passes[best] ? best : 1 - best;
             result->action = CheckAction::finish;
+            return;
+        }
+        if (!allow_restart) {
+            result->action = CheckAction::keep_iterating;
             return;
         }
         result->best = best;
@@ -350,11 +432,17 @@ template <class B> void InnerSolver<B>::restart(Point chosen) {
 }
 
 template <class B> InnerStatus InnerSolver<B>::advance(double abs_tol, double rel_tol, Budget& budget) {
-    auto result = check;
-    device.each(1, [=] PD_HD(int) {
-        result->abs_tol = abs_tol;
-        result->rel_tol = rel_tol;
-    });
+    // The captured checks read this persistent record. Held tolerances and
+    // continuations can reuse it without a device launch.
+    if (abs_tol != last_abs_tol || rel_tol != last_rel_tol) {
+        auto result = check;
+        device.each(1, [=] PD_HD(int) {
+            result->abs_tol = abs_tol;
+            result->rel_tol = rel_tol;
+        });
+        last_abs_tol = abs_tol;
+        last_rel_tol = rel_tol;
+    }
     TrialControl ctl = read_scalar(device, control);
     const auto end = ctl.accepted + settings.inner_limit;
     while (ctl.accepted < end) {
@@ -362,10 +450,16 @@ template <class B> InnerStatus InnerSolver<B>::advance(double abs_tol, double re
             return InnerStatus::time;
         if (budget.passes + 1 > budget.pass_limit)
             return InnerStatus::passes;
-        // PDQP.jl checks the first few iterates, then periodically. Queue graphs
-        // up to the next check. Rejections never advance an accepted-step limit.
-        int batch =
-            ctl.accepted < 10 ? 1 : settings.check_interval - int(ctl.accepted % settings.check_interval);
+        // Queue through the first check that may be due. Rejections never
+        // advance the accepted-step clock used by either schedule.
+        int batch = 1;
+        if (ctl.accepted >= 10) {
+            batch = settings.check_interval - int(ctl.accepted % settings.check_interval);
+            if (stop_graph) {
+                int interval = settings.stop_check_interval;
+                batch = std::min(batch, interval - int(ctl.accepted % interval));
+            }
+        }
         batch = int(std::min<std::int64_t>(batch, end - ctl.accepted));
         if (budget.pass_limit - budget.passes < batch)
             batch = int(budget.pass_limit - budget.passes);
@@ -382,11 +476,16 @@ template <class B> InnerStatus InnerSolver<B>::advance(double abs_tol, double re
             return InnerStatus::time;
         if (ctl.accepted == before.accepted)
             continue;
-        // A work-budget boundary can split an epoch. Keep the restart/check
-        // schedule independent of K_in when Algorithm 3 continues that epoch.
-        if (ctl.accepted >= 10 && ctl.accepted % settings.check_interval != 0)
+        // Sections 3.3.3 and 3.3.7. An extra stop check can accept an iterate
+        // without moving the regular restart schedule or its progress history.
+        // Algorithm 3 continuations keep both schedules on the same clock.
+        bool restart_due = ctl.accepted < 10 || ctl.accepted % settings.check_interval == 0;
+        if (restart_due)
+            check_graph();
+        else if (stop_graph && ctl.accepted % settings.stop_check_interval == 0)
+            stop_graph();
+        else
             continue;
-        check_graph();
         auto decision = read_scalar(device, check);
         if (decision.action == CheckAction::error)
             return InnerStatus::error;

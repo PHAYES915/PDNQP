@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=pdnqp-cutest107-crc-v2
+#SBATCH --job-name=pdnqp-cutest107-crc-outer-v1
 #SBATCH --clusters=gpu
 #SBATCH --partition=a100_nvlink
 #SBATCH --constraint=a100&80g
@@ -28,5 +28,5 @@ module purge
 if (( $# )); then module load "$@"; fi
 module list 2>&1
 export SLURM_EXPORT_ENV=ALL OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
-export NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1 PYTHONUNBUFFERED=1
+export NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 exec srun --ntasks=1 --cpus-per-task=4 --cpu-bind=cores "$python" -u benchmarks/crc/campaign.py run "$run"

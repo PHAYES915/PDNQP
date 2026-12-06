@@ -51,19 +51,23 @@ template <class Backend> class InnerSolver {
     InnerStatus advance(double abs_tol, double rel_tol, Budget&);
     void extract(double* x);
     void trial();
-    void check_points();
+    void check_points(bool allow_restart);
     void restart(Point);
     void set_point(Point from, Point to);
     void materialize(const double* sigma);
+    template <class F> void for_scaling_rows(F operation);
     Backend& device;
     Settings settings;
     InnerData data{};
+    const int* long_rows = nullptr;
+    int long_row_count = 0;
     Point current{}, averaged{}, candidate{};
     double *reference_w, *reference_y, *warm_dual;
     TrialControl* control;
     CheckControl* check;
+    double last_abs_tol = -1, last_rel_tol = -1;
     CheckMetrics* metrics;
     Sums<2>*energy, *movement;
-    Graph trial_graph, check_graph, restart_graph[2];
+    Graph trial_graph, check_graph, stop_graph, restart_graph[2];
 };
 } // namespace pdnqp

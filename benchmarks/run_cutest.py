@@ -68,7 +68,8 @@ def certificate(model, status, direction, tol):
     return bool(in_cone and descent)
 
 
-def attempts(args, path, profile, model, solution, *, start_step=0, stop_step=8, wall_timeout=None):
+def attempts(args, path, profile, model, solution, *, start_step=0, stop_step=8,
+             wall_timeout=None, solver_options=(), diagnostics=False):
     """The paper times the first accepted solver call, excluding rejected calls."""
     external_tol = PROFILES[profile][0]
     for step in range(start_step, stop_step):
@@ -76,6 +77,7 @@ def attempts(args, path, profile, model, solution, *, start_step=0, stop_step=8,
         cmd = [str(args.solver.resolve()), str(path), "--backend", args.backend]
         if args.config:
             cmd += ["--config", str(args.config)]
+        cmd.extend(solver_options)
         cmd += ["--set", f"abs_tol={tol}", "--set", f"rel_tol={tol}", "--set", f"time_limit={args.time_limit}",
                 "--solution", str(solution)]
         record = dict(problem=path.stem, profile=profile, attempt=step+1, internal_tol=tol,
@@ -94,12 +96,22 @@ def attempts(args, path, profile, model, solution, *, start_step=0, stop_step=8,
             record.update(seconds=seconds, status=status)
             for field in ("outer_calls", "inner_iterations", "rejected_steps", "kkt_passes", "gamma"):
                 record[field] = result[field]
-            if status == "time_limit" or seconds >= args.time_limit:
+            timed_out = status == "time_limit" or seconds >= args.time_limit
+            if diagnostics:
+                for field in ("equality_audits", "equality_acceptance", "dual_polish_iterations",
+                              "primal_scale", "dual_scale"):
+                    record[field] = result[field]
+            if timed_out and not diagnostics:
                 yield record
                 return
             point = json.loads(solution.read_text())
             x, lam = np.asarray(point["x"], dtype=float), np.asarray(point["lambda"], dtype=float)
             direction = np.asarray(point["certificate"], dtype=float)
+            if timed_out:
+                valid, rp, rd = kkt(model, x, lam, external_tol)
+                record.update(cutoff_point_passes=valid, primal=rp, stationarity=rd)
+                yield record
+                return
             if status in ("primal_infeasible", "dual_infeasible"):
                 classification = "PI" if status == "primal_infeasible" else "DI"
                 if certificate(model, status, direction, min(1e-7, external_tol)):

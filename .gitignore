@@ -1,0 +1,8 @@
+/build*/
+/benchmark-results/
+/benchmark-data/
+/pdnqp-cutest-source.zip
+/pdnqp-cutest107-crc-*.tar.gz*
+/crc-results-*/
+/crc-*.out
+__pycache__/

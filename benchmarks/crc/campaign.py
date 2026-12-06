@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,9 +22,10 @@ import time
 from types import SimpleNamespace
 
 from control import HERE, ROOT, SPEC, checked, job_info, save, sha, stamp, verify_job
+from solver_policy import structural_settings
 sys.path.insert(0, str(ROOT/"benchmarks"))
 from models import load_model, manifest
-from run_cutest import attempts, PROFILES
+from run_cutest import attempts, certificate, kkt, PROFILES
 
 ACCEPT = {"KKT", "PI", "DI"}
 NATIVE = {"stationary", "primal_infeasible", "dual_infeasible", "time_limit",
@@ -90,7 +92,7 @@ def replay(run, rows):
     return cells
 
 
-def report(run, rows=None, cells=None):
+def report(run, rows=None, cells=None, *, write=True):
     rows = manifest() if rows is None else rows
     cells = replay(run, rows) if cells is None else cells
     summary = dict(experiment=SPEC["version"], hardware="CRC A100-SXM4-80GB", paper_hardware="H100 80GB",
@@ -121,7 +123,8 @@ def report(run, rows=None, cells=None):
             meets_paper_success_count=successes >= target_count if complete else None,
             meets_paper_sgm10=sgm <= target_time if complete else None,
             matches_all_classifications=agrees == len(group) if complete else None)
-    # Reporting is also safe from a login node while the event log is growing.
+    if not write:
+        return summary
     with tempfile.NamedTemporaryFile(mode="w", newline="", dir=run, delete=False, encoding="utf8") as f:
         writer = csv.DictWriter(f, list(output[0]))
         writer.writeheader()
@@ -129,6 +132,35 @@ def report(run, rows=None, cells=None):
     os.replace(f.name, run/"cases.csv")
     save(run/"summary.json", summary)
     return summary
+
+
+def verify_results(run):
+    import numpy as np
+
+    rows = manifest()
+    cells = replay(run, rows)
+    checked_points = Counter()
+    for (name, profile), cell in cells.items():
+        if cell.state not in ACCEPT:
+            continue
+        event = cell.final
+        relative = f"solutions/{profile}/{name}.json.gz"
+        point_path = run / relative
+        if event["point_file"] != relative or sha(point_path) != event["point_sha256"]:
+            raise ValueError(f"point checksum or path disagrees on {name}/{profile}")
+        with gzip.open(point_path, "rt", encoding="utf-8") as f:
+            point = json.load(f)
+        model, tolerance = cached_model(name), PROFILES[profile][0]
+        if cell.state == "KKT":
+            valid, _, _ = kkt(model, np.asarray(point["x"], dtype=float), np.asarray(point["lambda"], dtype=float),
+                              tolerance)
+        else:
+            valid = certificate(model, event["status"], np.asarray(point["certificate"], dtype=float),
+                                min(1e-7, tolerance))
+        if not valid:
+            raise ValueError(f"point failed independent acceptance on {name}/{profile}")
+        checked_points[profile] += 1
+    return dict(report(run, rows, cells, write=False), independently_verified=dict(checked_points))
 
 
 def device_info():
@@ -206,7 +238,9 @@ def preflight(plan, run, rows, build, deadline):
          slurm={k:os.environ.get(k) for k in ("SLURM_JOB_ID","SLURM_JOB_ACCOUNT","SLURM_JOB_PARTITION",
                "SLURM_CPUS_PER_TASK","SLURM_JOB_GPUS","CUDA_VISIBLE_DEVICES")},
          solver_sha256=sha(exe), defaults=checked([str(exe),"--defaults"]), release_sha256=plan["manifest"],
-         model_set_sha256=SPEC["model_set_sha256"]))
+         model_set_sha256=SPEC["model_set_sha256"], solver_settings=SPEC["solver_settings"],
+         policy_sha256=sha(HERE/"solver_policy.py"), fixed_config_sha256=sha(ROOT/"benchmarks/configs/fixed-equalities.cfg"),
+         warm_cuda_context=True, solve_start="zero"))
     return exe
 
 
@@ -226,13 +260,21 @@ def single(exe, cell, stage, deadline, scratch, log):
         available = min(available, SPEC["coverage_call_seconds"])
     elif stage == "pilot":
         available = min(available, limit+5)
-    args = SimpleNamespace(solver=exe, backend="cuda", time_limit=limit, config=None)
+    config, settings = structural_settings(model, cell.profile)
+    settings.extend(f"{name}={value}" for name, value in SPEC["solver_settings"].items())
+    options = ["--warm-context"]
+    for setting in settings:
+        options.extend(("--set", setting))
+    args = SimpleNamespace(solver=exe, backend="cuda", time_limit=limit, config=config)
     solution = scratch/"point.json"
     solution.unlink(missing_ok=True)
     start = time.monotonic()
+    print(now(), "BEGIN", stage, cell.profile, cell.name, f"attempt={cell.step+1}", flush=True)
     result = next(attempts(args, path, cell.profile, model, solution,
-                           start_step=cell.step, stop_step=cell.step+1, wall_timeout=available))
-    result.update(stage=stage, utc=now(), elapsed_wall_seconds=time.monotonic()-start)
+                           start_step=cell.step, stop_step=cell.step+1, wall_timeout=available,
+                           solver_options=options, diagnostics=True))
+    result.update(stage=stage, utc=now(), elapsed_wall_seconds=time.monotonic()-start,
+                  solver_settings=settings, structure_config=config.name if config else None)
     if stage != "pilot" and result["outcome"] in ACCEPT:
         # Keep the original-space point or certificate for independent rechecking.
         run = Path(log.name).parent
@@ -248,6 +290,7 @@ def single(exe, cell, stage, deadline, scratch, log):
         if isinstance(v, float) and not math.isfinite(v):
             result[k] = None
     record(log, result)
+    print(result["utc"], "END", stage, cell.profile, cell.name, result["outcome"], result["status"], flush=True)
     return result
 
 
@@ -300,6 +343,8 @@ def campaign(run, rows, exe, scratch, end, pilot_end):
 
 
 def run_job(run):
+    # Slurm can leave SIGCHLD blocked, which stalls CMake's compiler probes.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
     plan = json.loads((run/"allocation.json").read_text())
     if plan["root"] != str(ROOT) or plan["job_id"] != os.environ.get("SLURM_JOB_ID"):
         raise RuntimeError("this job has no matching release receipt")
@@ -332,10 +377,13 @@ def run_job(run):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "report"))
+    parser.add_argument("action", choices=("run", "report", "progress", "verify"))
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
-    if args.action=="run":
-        run_job(args.directory.resolve())
+    path = args.directory.resolve()
+    if args.action == "run":
+        run_job(path)
+    elif args.action == "verify":
+        print(json.dumps(verify_results(path), indent=2))
     else:
-        print(json.dumps(report(args.directory.resolve()), indent=2))
+        print(json.dumps(report(path, write=args.action == "report"), indent=2))

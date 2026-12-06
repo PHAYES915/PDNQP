@@ -49,7 +49,8 @@ template <int N> using Maxima = Statistics<N, true>;
 template <int N> using Sums = Statistics<N, false>;
 
 struct Csr {
-    int rows, columns;
+    int rows;
+    bool short_rows;
     const int *offsets, *indices;
     double* values;
     void* plan = nullptr; // cuSPARSE descriptors and persistent SpMV workspace.
@@ -64,7 +65,7 @@ struct Cpu {
             std::memcpy(to, from, bytes);
     }
     void download(void* to, const void* from, std::size_t bytes) { upload(to, from, bytes); }
-    void attach(Csr&) {}
+    void attach(Csr&, const SparseMatrix&, bool, bool) {}
     template <class F> void each(int size, F f) {
         for (int i = 0; i < size; ++i)
             f(i);
@@ -89,10 +90,17 @@ struct Cpu {
 #ifdef __CUDACC__
 namespace gpu {
 constexpr int threads = 256, max_blocks = 1024;
+constexpr int max_reduction_width = 12;
 void check(cudaError_t code);
 template <class F> __global__ void map_kernel(int n, F f) {
     for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
         f(int(i));
+}
+template <class F> __global__ void map_warps(int n, F f) {
+    int lane = threadIdx.x % 32;
+    for (long long i = (blockIdx.x * blockDim.x + threadIdx.x) / 32; i < n;
+         i += gridDim.x * (blockDim.x / 32))
+        f(int(i), lane);
 }
 template <class R> __device__ R warp_reduce(R value) {
     for (int step = 16; step; step /= 2) {
@@ -133,15 +141,34 @@ class Cuda {
     void release(void*);
     void upload(void*, const void*, std::size_t);
     void download(void*, const void*, std::size_t);
-    void attach(Csr&);
+    void attach(Csr&, const SparseMatrix&, bool preprocess, bool allow_short_rows);
     void multiply(Csr, const double*, double*);
+    template <class Consume> void multiply_short_rows(Csr a, const double* x, double* y, Consume consume) {
+        // Keep the accumulation identical in the standalone and fused paths.
+        each(a.rows, [=] __device__(int row) {
+            double sum = 0;
+            for (int k = a.offsets[row]; k < a.offsets[row + 1]; ++k)
+                sum += a.values[k] * x[a.indices[k]];
+            y[row] = sum;
+            consume(row, sum);
+        });
+    }
     Graph capture(Graph);
     template <class F> void each(int n, F f) {
-        if (n)
+        if (n == 1)
+            gpu::map_kernel<<<1, 1, 0, stream>>>(n, f);
+        else if (n > 1)
             gpu::map_kernel<<<gpu::blocks(n), gpu::threads, 0, stream>>>(n, f);
     }
+    template <class F> void each_warp(int n, F f) {
+        constexpr int warps_per_block = gpu::threads / 32;
+        if (n > 0) {
+            int blocks = std::min(gpu::max_blocks, (n - 1) / warps_per_block + 1);
+            gpu::map_warps<<<blocks, gpu::threads, 0, stream>>>(n, f);
+        }
+    }
     template <class R, class F> void reduce(int n, R* result, F f) {
-        static_assert(R::width <= 8);
+        static_assert(R::width <= gpu::max_reduction_width);
         int blocks = gpu::blocks(n);
         auto partial = static_cast<R*>(scratch);
         gpu::reduce_kernel<<<blocks, gpu::threads, 0, stream>>>(n, blocks == 1 ? result : partial, f);
@@ -182,9 +209,9 @@ template <class B> class Arena {
         device.upload(p, v.data(), v.size() * sizeof(T));
         return p;
     }
-    Csr matrix(const SparseMatrix& m) {
-        Csr csr{m.rows, m.columns, put(m.offsets), put(m.indices), put(m.values)};
-        device.attach(csr);
+    Csr matrix(const SparseMatrix& m, bool preprocess = false, bool allow_short_rows = false) {
+        Csr csr{m.rows, false, put(m.offsets), put(m.indices), put(m.values)};
+        device.attach(csr, m, preprocess, allow_short_rows);
         return csr;
     }
     B& device;

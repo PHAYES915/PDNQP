@@ -54,10 +54,29 @@ struct Settings {
     double restart_sufficient = 0.2, restart_necessary = 0.8, restart_fraction = 0.36;
     double certificate_tol = 1e-7, anderson_ridge = 1e-10, anderson_max_gain = 5;
     int certificate_polish_steps = 32, certificate_affine_polish_steps = 4096;
+    int eliminate_fixed_variables = 0, scale_initial_penalty_by_rows = 0;
+    int stop_check_interval = 0; // Optional extra inner KKT checks between restart checks.
+    int short_row_spmv = 0; // Experimental CUDA path for repeated products with short CSR rows.
+    int fuse_short_row_dual = 0; // Fuse eligible B*w with the trial dual update.
+    int selective_tuning = 0; // Enable the standard-accuracy, mostly-fixed equality policy.
+    int original_equality_audit = 0; // Check a stalled feasible point in original coordinates.
+    int equality_dual_polish_steps = 0; // Positive values also enable the audit and cap each LSQR solve.
+    int center_tolerance_floor = 0; // Keep the center feasibility threshold at least as large as the outer target.
+    int original_coordinate_stop = 0; // Require the original-model KKT test before reporting stationarity.
+    int certified_proximal_shift = 0; // Guarantee positive shifted curvature using a sparse row bound.
+    int repair_slack_multipliers = 0; // Try clearing inactive inequality multipliers before the final KKT check.
+    double feasibility_forcing_fraction = 0; // Floor inner tolerances using the remaining primal infeasibility.
+    int inner_tolerance_update_interval = 1; // Completed outer updates per tightening of the inner tolerances.
+    int adaptive_penalties = 0; // Adapt the starting penalty and recover persistent original-row violations.
+    int penalty_stall_window = 16; // Updates to observe before a row can receive an extra increase.
+    double penalty_stall_fraction = 0.75; // Remaining fraction of the reference violation that counts as progress.
+    double penalty_start_concentration = 0.5; // Minimum share of squared violation from one row. Zero disables.
+    double penalty_balance_limit = 10; // Largest stationarity/feasibility error ratio permitting extra growth.
     void validate() const;
 };
 
 enum class Backend { cpu, cuda };
+enum class EqualityAcceptance { none, original_point, polished_multipliers };
 enum class Status {
     stationary,
     primal_infeasible,
@@ -84,6 +103,13 @@ struct Result {
     Residuals residuals;
     double objective = 0, gamma = 0, seconds = 0;
     std::int64_t outer_calls = 0, inner_iterations = 0, rejected_steps = 0, kkt_passes = 0;
+    std::int64_t equality_audits = 0, dual_polish_iterations = 0;
+    EqualityAcceptance equality_acceptance = EqualityAcceptance::none;
+    std::int64_t slack_multiplier_repair_attempts = 0;
+    bool slack_multipliers_repaired = false;
+    std::int64_t inner_tolerance_updates = 0; // Evaluations of the adaptive rule in Section 3.2.4.
+    bool adaptive_penalty_start_used = false;
+    std::int64_t adaptive_penalty_updates = 0, adaptive_row_increases = 0;
 };
 
 Problem read_problem(const std::string& path);

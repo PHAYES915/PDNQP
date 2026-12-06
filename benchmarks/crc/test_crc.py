@@ -19,8 +19,8 @@ from run_cutest import attempts
 
 
 class Billing(unittest.TestCase):
-    def test_releases_share_the_original_budget_receipt(self):
-        self.assertEqual(ctl.LOCK.name, "cutest107-crc-v1.json")
+    def test_campaign_uses_its_versioned_receipt(self):
+        self.assertEqual(ctl.LOCK.name, ctl.SPEC["version"]+".json")
         self.assertEqual(ctl.JOB_NAME, "pdnqp-"+ctl.SPEC["version"])
 
     def test_published_and_changed_weights(self):
@@ -32,11 +32,11 @@ class Billing(unittest.TestCase):
             ctl.weights_rate("CPU=0,GRES/gpu=8,license/service=2", "MAX_TRES")
         rate = ctl.D(8)
         budget = ctl.quote(rate, 1, 4320)
-        self.assertEqual((budget["wall_minutes"],budget["wall_su"],budget["maximum_su"]), (3600,480,496))
-        for rate in [4,8,9,12,16,24,32,64]:
+        self.assertEqual((budget["wall_minutes"],budget["wall_su"],budget["maximum_su"]), (2760,368,368.27))
+        for rate in [4,8,9,12,16,24,32]:
             b = ctl.quote(ctl.D(rate), 180, 4320)
-            self.assertLessEqual(b["maximum_su"], 500)
-            self.assertLessEqual(b["wall_su"], 480)
+            self.assertLessEqual(b["maximum_su"]+ctl.SPEC["prior_usage_upper_su"], 450)
+            self.assertLessEqual(b["wall_su"], 368)
         with self.assertRaises(ValueError):
             ctl.quote(ctl.D(512), 120, 4320)
 
@@ -48,7 +48,7 @@ class Billing(unittest.TestCase):
               "TRESBillingWeights":"CPU=0,Mem=0G,GRES/gpu=8","OverTimeLimit":"NONE"}
         with patch.object(ctl,"live_partition",return_value=(part,"a100,80g|gpu:8|128|1000000")):
             with patch.object(ctl,"checked",return_value="PriorityFlags = MAX_TRES\nOverTimeLimit = 0 min\nKillWait = 30 sec"):
-                self.assertEqual(ctl.live_quote()["maximum_su"],496)
+                self.assertEqual(ctl.live_quote()["maximum_su"],368.27)
             with patch.object(ctl,"checked",return_value="PriorityFlags = MAX_TRES\nOverTimeLimit = UNLIMITED\nKillWait = 30 sec"):
                 with self.assertRaises(ValueError):
                     ctl.live_quote()
@@ -70,8 +70,8 @@ class Billing(unittest.TestCase):
                     fake_job.update(JobId="42", JobName=ctl.JOB_NAME, Partition="a100_nvlink",
                                     Account="test", Requeue="0", Comment=token, WorkDir=str(ctl.ROOT),
                                     JobState="PENDING", Priority="0", Reason="JobHeldUser", NumNodes="1-1",
-                                    ReqTRES="cpu=4,mem=16G,node=1,billing=8,gres/gpu=1", QOS="gpu-normal",
-                                    TimeLimit="2-12:00:00")
+                                    ReqTRES="cpu=4,mem=16G,node=1,billing=8,gres/gpu=1", QOS=ctl.SPEC["qos"],
+                                    TimeLimit="1-22:00:00")
                     return "42;gpu"
                 return ""
             with (patch.object(ctl,"RUN",run),patch.object(ctl,"LOCK",lock),
@@ -201,11 +201,33 @@ class Scoring(unittest.TestCase):
         self.assertEqual(r["internal_tol"],1e-6/8)
         self.assertEqual(r["status"],"campaign_cutoff")
 
+    def test_production_settings_reach_the_solver(self):
+        def observe(profile, problem, config, expected):
+            def check(args, path, calibration_profile, model, point, **kwargs):
+                self.assertEqual(calibration_profile, profile)
+                self.assertEqual(args.config.name if args.config else None, config)
+                self.assertEqual(set(kwargs["solver_options"][2::2]), expected)
+                self.assertEqual(kwargs["solver_options"][0], "--warm-context")
+                self.assertEqual((kwargs["start_step"], kwargs["stop_step"]), (1, 2))
+                yield event(c.Cell(problem,profile,step=1),"full","time_limit","F",3600)
+            with (patch.object(c,"attempts",side_effect=check), tempfile.TemporaryDirectory() as tmp,
+                  (Path(tmp)/"attempts.jsonl").open("x") as log, contextlib.redirect_stdout(io.StringIO())):
+                c.single(Path("solver"), c.Cell(problem,profile,step=1),"full",time.monotonic()+10,
+                         Path(tmp), log)
+
+        common = {"short_row_spmv=1", "center_tolerance_floor=1", "original_coordinate_stop=1",
+                  "certified_proximal_shift=0"}
+        observe("high", "A2ENDNDL", "fixed-equalities.cfg",
+                common | {"check_interval=24", "sigma_init=180", "equality_dual_polish_steps=30"})
+        observe("standard", "A2ENDNDL", "fixed-equalities.cfg", common | {"check_interval=24"})
+        observe("standard", "HS44", None, common)
+
     @unittest.skipUnless(os.environ.get("PDNQP_TEST_SOLVER"),"set PDNQP_TEST_SOLVER for native CPU integration")
     def test_real_solver_and_independent_checker(self):
         exe=Path(os.environ["PDNQP_TEST_SOLVER"])
         def use_local_cpu(args,*rest,**options):
             args.backend="cpu"
+            options["solver_options"] = [arg for arg in options["solver_options"] if arg != "--warm-context"]
             return attempts(args,*rest,**options)
         with tempfile.TemporaryDirectory() as tmp, patch.object(c,"attempts",side_effect=use_local_cpu):
             folder=Path(tmp)
@@ -218,6 +240,7 @@ class Scoring(unittest.TestCase):
                         self.assertEqual(ctl.sha(point),r["point_sha256"])
                         with gzip.open(point,"rt") as data:
                             self.assertTrue(json.load(data)["x"])
+            self.assertEqual(c.verify_results(folder)["independently_verified"], {"standard": 4, "high": 4})
 
 
 if __name__=="__main__":

@@ -18,8 +18,8 @@ def members():
     if len({r["problem"] for r in cases}) != 107 or len(cases) != 107:
         raise ValueError("expected the 107 unique CUTEst cases")
     paths = [ROOT/name for name in ("CMakeLists.txt","README.md","THIRD_PARTY_NOTICES.txt",".clang-format")]
-    for directory, suffixes in {"src":{".cpp",".cu",".hpp"}, "include":{".hpp"}, "tests":{".cpp"},
-                                "examples":{".qp"}, "benchmarks":{".py",".csv",".json",".md",".sbatch"}}.items():
+    for directory, suffixes in {"src":{".cpp",".cu",".hpp"}, "include":{".hpp"}, "tests":{".cpp",".cu"},
+                                "examples":{".qp"}, "benchmarks":{".py",".csv",".json",".md",".sbatch",".cfg"}}.items():
         paths.extend(p for p in (ROOT/directory).rglob("*") if p.is_file() and p.suffix in suffixes)
     paths.append(ROOT/"benchmark-data/LICENSE.txt")
     for r in cases:

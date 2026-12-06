@@ -1,4 +1,5 @@
 #include "pdnqp/solver.hpp"
+#include "residuals.hpp"
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -143,16 +144,39 @@ void Settings::validate() const {
     require(unit(inner_rate_min) && inner_rate_min <= inner_rate_max && inner_rate_max < 1 &&
                 unit(center_rate) && anderson_memory >= 0 && ruiz_sweeps >= 0,
             "invalid outer updates");
+    require(inner_tolerance_update_interval > 0, "inner_tolerance_update_interval must be positive");
+    require(penalty_stall_window > 0, "penalty_stall_window must be positive");
+    require(adaptive_penalties == 0 || adaptive_penalties == 1, "adaptive_penalties must be 0 or 1");
+    require(positive(penalty_stall_fraction) && penalty_stall_fraction < 1,
+            "penalty_stall_fraction must be between zero and one, exclusively");
+    require(penalty_start_concentration >= 0 && penalty_start_concentration <= 1,
+            "penalty_start_concentration must be between zero and one");
+    require(positive(penalty_balance_limit), "penalty_balance_limit must be finite and positive");
+    require((eliminate_fixed_variables == 0 || eliminate_fixed_variables == 1) &&
+                (scale_initial_penalty_by_rows == 0 || scale_initial_penalty_by_rows == 1) &&
+                (short_row_spmv == 0 || short_row_spmv == 1) &&
+                (fuse_short_row_dual == 0 || (fuse_short_row_dual == 1 && short_row_spmv)) &&
+                (center_tolerance_floor == 0 || center_tolerance_floor == 1) &&
+                (original_coordinate_stop == 0 || original_coordinate_stop == 1) &&
+                (repair_slack_multipliers == 0 || repair_slack_multipliers == 1) &&
+                (certified_proximal_shift == 0 || certified_proximal_shift == 1) &&
+                (original_equality_audit == 0 || original_equality_audit == 1) &&
+                (selective_tuning == 0 || selective_tuning == 1),
+            "experimental switches must be 0 or 1");
     require(unit(step_safety) && weight_smoothing >= 0 && weight_smoothing <= 1 && positive(penalty_growth) &&
                 penalty_growth > 1 && positive(penalty_cap) && positive(step_shrink) && step_shrink < 1 &&
                 positive(initial_weight),
             "invalid step parameters");
     require(rejection_limit > 0 && check_interval > 0 && lanczos_steps > 0 && certificate_polish_steps >= 0 &&
-                certificate_affine_polish_steps >= 0 && inner_floor_ratio >= 0 && inner_floor_ratio <= 1 &&
+                certificate_affine_polish_steps >= 0 && equality_dual_polish_steps >= 0 &&
+                inner_floor_ratio >= 0 && inner_floor_ratio <= 1 &&
+                feasibility_forcing_fraction >= 0 && feasibility_forcing_fraction <= 1 &&
                 unit(restart_sufficient) && restart_sufficient <= restart_necessary &&
                 unit(restart_necessary) && unit(restart_fraction) && positive(certificate_tol) &&
                 positive(anderson_ridge) && positive(anderson_max_gain),
             "invalid numerical safeguards");
+    require(0 <= stop_check_interval && stop_check_interval <= check_interval,
+            "stop_check_interval must be between zero and check_interval");
 }
 
 bool Residuals::passes(double absolute, double relative) const {
@@ -161,8 +185,12 @@ bool Residuals::passes(double absolute, double relative) const {
            stationarity <= absolute + relative * dual_scale;
 }
 Residuals evaluate(const Problem& p, const Vector& x, const Vector& lambda) {
-    Residuals r;
     auto ax = p.A.multiply(x), qx = p.Q.multiply(x), atl = p.A.transpose().multiply(lambda);
+    return residuals_from_products(p, x, lambda, ax, qx, atl);
+}
+Residuals residuals_from_products(const Problem& p, const Vector& x, const Vector& lambda,
+                                  const Vector& ax, const Vector& qx, const Vector& atl) {
+    Residuals r;
     if (!all_finite(x) || !all_finite(lambda) || !all_finite(ax) || !all_finite(qx) || !all_finite(atl))
         return {infinity, infinity, 1, 1};
     for (int i = 0; i < p.A.rows; ++i) {

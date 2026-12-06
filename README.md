@@ -29,6 +29,7 @@ Choose the compute capability of the target device when building for another GPU
 | File | Responsibility |
 | --- | --- |
 | [outer_solver.cpp](src/outer_solver.cpp) | Algorithm 3, multiplier and penalty updates, tolerance schedules, center acceptance, resource limits, and unscaling |
+| [equality_polish.cpp](src/equality_polish.cpp) | Optional original-coordinate audit and sparse LSQR correction for equality multipliers |
 | [inner_solver.cpp](src/inner_solver.cpp) | Algorithm 4, residual-consistent warm starts, inner Ruiz scaling, diagonal steps, trial acceptance, averages, stopping and restarts |
 | [cuda_kernels.cu](src/cuda_kernels.cu) and [execution.hpp](src/execution.hpp) | Device memory, reusable CSR descriptors, cuSPARSE SpMV, CUDA graph replay, parallel component updates and FP64 reductions |
 | [scaling.cpp](src/scaling.cpp) | Outer Ruiz sweeps, objective scaling, Lanczos estimate for `1/gamma`, and construction of the fixed inner Hessian and constraint patterns |
@@ -38,6 +39,25 @@ Choose the compute capability of the target device when building for another GPU
 The CPU and CUDA builds compile the same inner and outer algorithms. Each inner trial evaluates one product with each of `H`, `B`, and `Bᵀ`. The solver reuses these products for the componentwise absolute interaction sums in (31) and the averaged KKT residuals. CUDA graphs handle the trial and its accept/reject decision, the current-versus-average stopping check, and the restart from either candidate. The restart graphs compute (26)–(27) on the device. The host reads small control records at check boundaries. Sparse structures and vector addresses persist across outer iterations. Penalty changes trigger rescaling of the stored numerical values. Applying `H` and `B` separately keeps the penalty-weighted normal matrix implicit.
 
 ## Configuration and reproduction choices
+
+On equality-only problems, `--set original_equality_audit=1` checks the original KKT conditions when a feasible outer iterate stalls near the requested tolerance. `--set equality_dual_polish_steps=30` also tries a bounded CPU least-squares correction for the multipliers using normalized columns of the original constraint matrix. Both options default to zero. Each attempt counts against the solver's walltime and sparse-work limits. A correction keeps the primal point fixed and must pass the full original-coordinate test, including any presolved variables and bounds.
+
+The outer-solver comparisons use three opt-in settings.
+
+- `--set center_tolerance_floor=1` floors each proximal-center feasibility tolerance at its corresponding outer tolerance. This extends the tightening rule in Section 3.2.5.
+- `--set original_coordinate_stop=1` uses Section 4.1 residuals to select stopping candidates and verifies them on the full original model, including eliminated variables.
+- `--set certified_proximal_shift=1` uses a Gershgorin lower bound in the shift calculation in Section 3.1.2. Loose bounds can produce a larger shift and increase solve time.
+
+Two more opt-in settings target slow outer convergence.
+
+- `--set repair_slack_multipliers=1` tries clearing multipliers on clearly slack inequality rows when complementarity blocks a candidate. The repair counts as one KKT pass and is accepted only if the full original model passes the Section 4.1 check with the corrected multipliers. The JSON result records attempts and successful repair.
+- `--set feasibility_forcing_fraction=0.05` floors the next inner tolerances at a fraction of the current relative primal violation, capped at 0.1 and at the respective starting tolerances. With original-coordinate stopping enabled, it uses the larger unmet violation from the scaled and original coordinates. The schedule from Section 3.2.4 resumes on feasibility. Use `--set scale_initial_penalty_by_rows=1` alongside it to try a stronger initial penalty.
+
+`--set inner_tolerance_update_interval=50` holds the scheduled inner absolute and relative tolerances for 50 completed outer updates, then applies equation (18) once using the latest iterate. The default interval is 1. An unfinished inner solve continues at the same tolerance. The optional feasibility floor and the proximal-center rule still track each outer update. The separate `check_interval` controls inner residual and restart checks. The JSON field `inner_tolerance_updates` counts equation (18) evaluations and stops increasing once both scheduled tolerances reach their floors. [Paired CPU experiment](benchmarks/tolerance_cadence.py)
+
+`--set adaptive_penalties=1` enables two tests in the outer solver. At startup, if one row accounts for at least half the squared scaled violation and the violation is large enough to dilute the initial penalty, the solver uses the mean squared violation to set a stronger shared penalty. During the solve, it can raise the penalty on a persistently infeasible active row that equation (17) leaves underweighted. Both the row and the global primal residual must stall in original units for 16 completed outer updates. A 25% improvement resets the corresponding window. Extra growth is allowed only when the projected stationarity error is at most ten times the feasibility error, each expressed as a multiple of its own stopping target. The growth factor and cap come from `penalty_growth` and `penalty_cap`.
+
+`penalty_start_concentration`, `penalty_stall_window`, `penalty_stall_fraction` and `penalty_balance_limit` configure these tests. Set `penalty_start_concentration=0` to disable the startup correction while retaining row recovery. The JSON fields `adaptive_penalty_start_used`, `adaptive_penalty_updates` and `adaptive_row_increases` report the startup decision, the number of outer updates with extra growth, and the total number of extra row increases. The default `adaptive_penalties=0` reproduces the existing policy. [Paired experiment](benchmarks/adaptive_penalties.py) · [Results](benchmarks/adaptive_penalties.md)
 
 The settings in Appendix A, Table 3 are the defaults in `pdnqp::Settings`. The CLI can export a complete editable configuration and override individual values for a run.
 
@@ -50,6 +70,13 @@ Configuration entries are `name=value`, with optional `#` comments. Later option
 
 Windows PowerShell can write the configuration in the CLI's text encoding with `.\build\pdnqp-solve.exe --defaults | Set-Content -Encoding ascii baseline.cfg`.
 
+Experimental tuning is opt-in. Set `selective_tuning=1` to enable fixed-variable elimination,
+row-scaled initial penalties and a 24-step check cadence for equality-only problems with at least
+5,000 variables, at least half exactly fixed, and absolute and relative tolerances of at least
+`1e-4`. Nondefault `check_interval` and `sigma_init` values take precedence. Set
+`short_row_spmv=1` to trial the CUDA path on each repeated inner product with at most eight entries
+in its longest CSR row.
+
 Section 3 leaves several numerical decisions open. The following choices are configurable and affect comparisons.
 
 - Outer objective scaling and initial penalty magnitude follow QPALM. The row growth multiplier is **1.1**, capped at **1e9**. The QPALM feasibility guard prevents penalty increases after primal feasibility is reached. If an inactive row would block growth across all active rows, the solver normalizes the split residuals by the largest active residual. [QPALM paper, §5](https://arxiv.org/pdf/2010.02653) · [QPALM outer implementation](https://github.com/Benny44/QPALM/blob/master/src/qpalm.c)
@@ -61,6 +88,8 @@ Section 3 leaves several numerical decisions open. The following choices are con
 - Certificates use the original box and an infinity-normalized direction. When a multiplier difference separates the finite bounds but misses stationarity on free columns, the port can refine it with matrix-free least squares. The default allows 32 refinement steps. For an equality system whose variables are all fixed or free, the first eligible projection has a larger budget of `certificate_affine_polish_steps=4096` to handle ill-conditioned free columns. Every refined direction must satisfy the original certificate tests. Set `certificate_polish_steps=0` to use raw iterate differences exclusively.
 
 ## CUTEst benchmark
+
+An experimental configuration substitutes fixed variables before scaling and multiplies the initial QPALM penalty by the constraint count. This reduces the regularization needed for the free variables and strengthens early feasibility steps on the large equality-constrained cases. The reported solution still uses the original coordinates and the checker still reads the original matrices. Use `--config benchmarks/configs/fixed-equalities.cfg` with the solver or the CUTEst runner to try it on selected cases. The default settings continue to use the paper’s initialization. [Experimental settings](benchmarks/configs/fixed-equalities.cfg)
 
 The benchmark manifest records the per-instance dimensions, statuses, solver times and rounded objectives from Appendix D. The published standard target is **104 accepted KKT points, 2 primal-infeasible and 1 dual-infeasible case**, with a 10-second shifted geometric mean of **4.4 s**. At high accuracy the targets are **98 KKT, 2 PI, 1 DI, 6 failures**, and **44.3 s**. The authors used an 80 GB H100 and a Xeon Platinum 8481C. [Per-case targets](benchmarks/cutest107.csv) · [Paper, §4.1, Table 2 and Appendix D](https://arxiv.org/pdf/2609.19557)
 

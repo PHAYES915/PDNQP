@@ -2,7 +2,7 @@
 
 Run both PDNQP accuracy profiles on the same GPU, with a single service-unit budget for compilation, tests, pilots, and measurements. The release includes 107 dimension-checked models and their SHA-256 digests. The paper used an 80 GB H100. This experiment uses one 80 GB A100-SXM4 on Pitt’s GPU cluster, partition `a100_nvlink`. The numerical targets are directly testable. The time comparison is specific to the A100. [PDNQP paper, §4.1, Table 2 and Appendix D](https://arxiv.org/pdf/2609.19557) · [Pitt GPU specifications](https://crc.pitt.edu/overview-crc-services/computing-hardware)
 
-Version 2 builds the updated solver from source. The 107 input files, acceptance checker and scoring protocol carry over from version 1. The packaged `benchmark-results/cpu-*` directories record the original CPU runs.
+This release builds the A100-tested outer solver from source with the center tolerance floor, original-coordinate stopping, short-row sparse products, and the Lanczos proximal shift. The same structure rule used in the paired runs selects fixed-variable elimination, row-scaled initial penalties, and a 24-step inner check interval for large, mostly-fixed equality problems. The selected penalty is 60 at standard accuracy and 180 at high accuracy. High-accuracy calls allow 30 iterations of multiplier polishing. Both profiles use zero starts and initialize the CUDA context before timing. The solver settings and their effective per-case selections are recorded in the run.
 
 ## What the budget buys
 
@@ -14,21 +14,21 @@ The one serial Slurm allocation requests one GPU, four CPUs and 16 GiB of node m
 | Build, verify the inputs, run CPU and CUDA regression tests | First 30 minutes at most | 4 SU maximum |
 | Six standard-accuracy pilots | Next 15 minutes at most | 2 SU maximum |
 | Both 107-case profiles and reporting | All remaining time in the same allocation | Shared remainder |
-| Entire job at its requested 60-hour limit | One allocation | **480 SU** |
-| Entire reservation, including two additional hours of accounting headroom | Same allocation | **496 SU** |
+| Entire job at its requested 46-hour limit | One allocation | **368 SU** |
+| Entire reservation, including two minutes of accounting headroom | Same allocation | **368.27 SU** |
 
 **Estimated use is about 185 SU.** The two published tables sum to 11.30 assigned hours, including six one-hour high-accuracy failures. The estimate allows twice that sum for this implementation, slower hardware, retries and checking, plus 30 minutes for setup and pilots. This is a planning assumption. A complete reproduction could require more time than the allocation.
 
-**The experiment ceiling is 500 SU.** The login-node check reads the partition weights, billing flags, time limit and kill grace. It shortens the requested walltime when the live rate or grace needs more headroom. The controller submits a single held, non-requeueable job, checks its effective billing TRES, account, QoS usage factor, and time limit, and then releases it. An unknown rate or an effective charge above the quote keeps the job held. The paid job rechecks its actual allocation before building. Versions 1 and 2 share a per-user submission receipt that prevents a second paid allocation across both bundles. The calculation assumes CRC applies the verified billing configuration for that allocation.
+**The combined experiment ceiling is 450 SU.** The manifest reserves 76 SU for earlier use and caps this release at 374 SU. The login-node check reads the partition weights, billing flags, time limit and kill grace. The controller submits a single held job, checks its effective billing TRES, account, QoS and time limit, and then releases it. The paid job rechecks its allocation before building. A versioned per-user receipt prevents duplicate submission.
 
 ## Run on CRC
 
 Upload the tarball and its adjacent `.sha256` file to your chosen persistent CRC project directory. The Open OnDemand file manager works for this step. In a **CRC login-node terminal**, from that directory, run:
 
 ```bash
-sha256sum -c pdnqp-cutest107-crc-v2.tar.gz.sha256
-tar --keep-old-files -xzf pdnqp-cutest107-crc-v2.tar.gz
-cd cutest107-crc-v2
+sha256sum -c pdnqp-cutest107-crc-outer-v1.tar.gz.sha256
+tar --keep-old-files -xzf pdnqp-cutest107-crc-outer-v1.tar.gz
+cd cutest107-crc-outer-v1
 python3 benchmarks/crc/control.py plan
 ```
 
@@ -46,7 +46,7 @@ python3 benchmarks/crc/control.py check --account "$SLURM_ACCOUNT"
 python3 benchmarks/crc/control.py submit --account "$SLURM_ACCOUNT"
 ```
 
-Use the controller for submission. It supplies the verified time limit and allocation receipt required by the batch script. The shared per-user receipt is stored at `~/.local/state/pdnqp/cutest107-crc-v1.json`. If submission loses its response, the intent remains reserved. Use the unique comment token from the receipt and `squeue -M gpu -u "$USER" -o "%i %j %T %r %k"` to find the exact held job. From the bundle that originally submitted the job, run `python3 benchmarks/crc/control.py release --job-id JOB_ID` to revalidate and release it. This recovery action creates no additional allocation.
+Use the controller for submission. It supplies the verified time limit and allocation receipt required by the batch script. This release stores the receipt at `~/.local/state/pdnqp/cutest107-crc-outer-v1.json`. If submission loses its response, the intent remains reserved. Use the unique comment token from the receipt and `squeue -M gpu -u "$USER" -o "%i %j %T %r %k"` to find the exact held job. From the original bundle, run `python3 benchmarks/crc/control.py release --job-id JOB_ID` to revalidate and release it.
 
 ## How a case is scored
 
@@ -64,7 +64,7 @@ From the release root on CRC, run:
 
 ```bash
 python3 benchmarks/crc/control.py status
-python3 benchmarks/crc/campaign.py report crc-results-cutest107-crc-v2
+python3 benchmarks/crc/campaign.py progress crc-results-cutest107-crc-outer-v1
 ```
 
 `status` reads the one allocation’s Slurm record, including elapsed seconds, exit code, allocated billing TRES and the corresponding SU estimate. CRC’s `crc-seff` or `crc-job-stats` can provide the site accounting view. The job log is `crc-JOB_ID.out`. The results directory contains:
@@ -75,7 +75,7 @@ python3 benchmarks/crc/campaign.py report crc-results-cutest107-crc-v2
 - `allocation.json`, `actual-allocation.json` and `provenance.json` with the reservation, actual GPU and software.
 - `finished.json` with separate flags for a successful job body and complete numerical coverage.
 
-Each attempt is flushed to persistent storage. The `report` command rebuilds the tables after an interruption using the durable events. Retrieve this results directory and the job log together to compare solver revisions. [CRC accounting commands](https://crc-pages.pitt.edu/user-manual/slurm/service-units/)
+Each attempt is flushed to persistent storage. The `progress` command reads live counts. The `report` command rebuilds the saved tables after an interruption. After retrieving the results directory and the job log, run `python3 benchmarks/crc/campaign.py verify RESULTS_DIRECTORY` on the workstation to check every saved point and certificate against the frozen models. [CRC accounting commands](https://crc-pages.pitt.edu/user-manual/slurm/service-units/)
 
 ## Run the budget and scoring tests locally
 

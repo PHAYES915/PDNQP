@@ -1,6 +1,7 @@
 #include "scaling.hpp"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -35,6 +36,7 @@ double leftmost_ritz(const Vector& diagonal, const Vector& off, double radius) {
 
 double proximal_shift(const SparseMatrix& Q, const Settings& s) {
     double norm = 0, lower_bound = infinity;
+    int widest_row = 0;
     for (int i = 0; i < Q.rows; ++i) {
         double diagonal = 0, off = 0;
         for (int k = Q.offsets[i]; k < Q.offsets[i + 1]; ++k) {
@@ -45,10 +47,19 @@ double proximal_shift(const SparseMatrix& Q, const Settings& s) {
         }
         norm = std::max(norm, std::abs(diagonal) + off);
         lower_bound = std::min(lower_bound, diagonal - off);
+        widest_row = std::max(widest_row, Q.offsets[i + 1] - Q.offsets[i]);
     }
     const double margin = s.gamma_margin * std::max(1.0, norm);
     if (norm == 0)
         return margin;
+    if (s.certified_proximal_shift) {
+        // Section 3.1.2, (11). A Ritz estimate can miss negative curvature.
+        // Gershgorin bounds the entire spectrum. Allow for rounding in the
+        // accumulated row sums, the subtraction, and the shifted diagonal.
+        const double roundoff = 8 * std::numeric_limits<double>::epsilon() * (widest_row + 2.0) *
+                                std::max(1.0, norm);
+        return std::max(margin, roundoff) + std::max(0.0, -lower_bound);
+    }
     std::mt19937_64 random(2026);
     Vector v(Q.rows), previous(Q.rows), diagonal, off;
     for (double& value : v)

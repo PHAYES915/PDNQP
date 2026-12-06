@@ -6,6 +6,9 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#ifdef PDNQP_HAS_CUDA
+#include <cuda_runtime_api.h>
+#endif
 
 namespace {
 using pdnqp::Settings;
@@ -27,8 +30,12 @@ const std::map<std::string, double Settings::*> real_options{
     {"step_safety", &Settings::step_safety},
     {"weight_smoothing", &Settings::weight_smoothing},
     {"penalty_growth", &Settings::penalty_growth},
+    {"penalty_stall_fraction", &Settings::penalty_stall_fraction},
+    {"penalty_start_concentration", &Settings::penalty_start_concentration},
+    {"penalty_balance_limit", &Settings::penalty_balance_limit},
     {"penalty_cap", &Settings::penalty_cap},
     {"inner_floor_ratio", &Settings::inner_floor_ratio},
+    {"feasibility_forcing_fraction", &Settings::feasibility_forcing_fraction},
     {"step_shrink", &Settings::step_shrink},
     {"initial_weight", &Settings::initial_weight},
     {"restart_sufficient", &Settings::restart_sufficient},
@@ -42,10 +49,25 @@ const std::map<std::string, int Settings::*> int_options{
     {"certificate_affine_polish_steps", &Settings::certificate_affine_polish_steps},
     {"outer_limit", &Settings::outer_limit},
     {"inner_limit", &Settings::inner_limit},
+    {"inner_tolerance_update_interval", &Settings::inner_tolerance_update_interval},
+    {"adaptive_penalties", &Settings::adaptive_penalties},
+    {"penalty_stall_window", &Settings::penalty_stall_window},
     {"anderson_memory", &Settings::anderson_memory},
     {"ruiz_sweeps", &Settings::ruiz_sweeps},
     {"rejection_limit", &Settings::rejection_limit},
     {"check_interval", &Settings::check_interval},
+    {"stop_check_interval", &Settings::stop_check_interval},
+    {"short_row_spmv", &Settings::short_row_spmv},
+    {"fuse_short_row_dual", &Settings::fuse_short_row_dual},
+    {"selective_tuning", &Settings::selective_tuning},
+    {"center_tolerance_floor", &Settings::center_tolerance_floor},
+    {"original_coordinate_stop", &Settings::original_coordinate_stop},
+    {"repair_slack_multipliers", &Settings::repair_slack_multipliers},
+    {"certified_proximal_shift", &Settings::certified_proximal_shift},
+    {"original_equality_audit", &Settings::original_equality_audit},
+    {"equality_dual_polish_steps", &Settings::equality_dual_polish_steps},
+    {"eliminate_fixed_variables", &Settings::eliminate_fixed_variables},
+    {"scale_initial_penalty_by_rows", &Settings::scale_initial_penalty_by_rows},
     {"lanczos_steps", &Settings::lanczos_steps}};
 std::string trim(const std::string& s) {
     auto left = s.find_first_not_of(" \t\r\n");
@@ -105,7 +127,7 @@ int main(int argc, char** argv) {
         }
         if (argc < 2 || std::string(argv[1]) == "--help") {
             std::cout << "pdnqp-solve MODEL [--backend cpu|cuda] [--config FILE] [--set name=value] "
-                         "[--solution FILE]\n"
+                         "[--solution FILE] [--warm-context]\n"
                          "pdnqp-solve --defaults\n";
             return argc < 2 ? 2 : 0;
         }
@@ -115,8 +137,13 @@ int main(int argc, char** argv) {
         auto backend = pdnqp::Backend::cpu;
 #endif
         std::string solution;
+        bool warm_context = false;
         for (int i = 2; i < argc; ++i) {
             std::string option = argv[i];
+            if (option == "--warm-context") {
+                warm_context = true;
+                continue;
+            }
             if (++i >= argc)
                 throw std::runtime_error("missing value for " + option);
             std::string value = argv[i];
@@ -134,6 +161,17 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("invalid option: " + option + " " + value);
         }
         auto p = pdnqp::read_problem(argv[1]);
+        if (warm_context) {
+            if (backend != pdnqp::Backend::cuda)
+                throw std::runtime_error("--warm-context requires the CUDA backend");
+#ifdef PDNQP_HAS_CUDA
+            // CUDA 12 initializes the primary context here, before solve() starts its clock.
+            if (auto error = cudaSetDevice(0); error != cudaSuccess)
+                throw std::runtime_error(cudaGetErrorString(error));
+#else
+            throw std::runtime_error("--warm-context requires a CUDA build");
+#endif
+        }
         auto r = pdnqp::solve(p, settings, backend);
         if (!solution.empty()) {
             std::ofstream file(solution);
@@ -150,6 +188,18 @@ int main(int argc, char** argv) {
                   << (backend == pdnqp::Backend::cpu ? "cpu" : "cuda") << "\",\"seconds\":" << r.seconds
                   << ",\"outer_calls\":" << r.outer_calls << ",\"inner_iterations\":" << r.inner_iterations
                   << ",\"rejected_steps\":" << r.rejected_steps << ",\"kkt_passes\":" << r.kkt_passes
+                  << ",\"inner_tolerance_updates\":" << r.inner_tolerance_updates
+                  << ",\"adaptive_penalty_start_used\":" << (r.adaptive_penalty_start_used ? "true" : "false")
+                  << ",\"adaptive_penalty_updates\":" << r.adaptive_penalty_updates
+                  << ",\"adaptive_row_increases\":" << r.adaptive_row_increases
+                  << ",\"equality_audits\":" << r.equality_audits
+                  << ",\"dual_polish_iterations\":" << r.dual_polish_iterations
+                  << ",\"slack_multiplier_repair_attempts\":" << r.slack_multiplier_repair_attempts
+                  << ",\"slack_multipliers_repaired\":" << (r.slack_multipliers_repaired ? "true" : "false")
+                  << ",\"equality_acceptance\":\""
+                  << (r.equality_acceptance == pdnqp::EqualityAcceptance::original_point ? "original_point" :
+                      r.equality_acceptance == pdnqp::EqualityAcceptance::polished_multipliers ?
+                          "polished_multipliers" : "none") << '"'
                   << ",\"objective\":";
         number(std::cout, r.objective);
         std::cout << ",\"gamma\":";

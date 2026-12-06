@@ -20,8 +20,8 @@ ROOT = HERE.parents[1]
 SPEC = json.loads((HERE/"experiment.json").read_text())
 RUN = ROOT/("crc-results-"+SPEC["version"])
 JOB_NAME = "pdnqp-"+SPEC["version"]
-# Both releases draw from the same one-allocation budget. Keep the v1 receipt path.
-LOCK = Path.home()/".local"/"state"/"pdnqp"/"cutest107-crc-v1.json"
+# Older releases share their original receipt. A new campaign keeps a separate receipt.
+LOCK = Path.home()/".local"/"state"/"pdnqp"/(SPEC.get("receipt_version", "cutest107-crc-v1")+".json")
 D = Decimal
 
 
@@ -111,6 +111,8 @@ def quote(rate, grace_minutes, max_minutes):
         raise ValueError("invalid billing rate")
     if not 0 < SPEC["nominal_su"] <= SPEC["hard_su"] <= 500:
         raise ValueError("this experiment has an absolute budget of 500 SU")
+    if SPEC.get("prior_usage_upper_su", 0) + SPEC["hard_su"] > SPEC.get("combined_hard_su", 500):
+        raise ValueError("the new reservation and prior usage exceed the combined campaign budget")
     grace = max(SPEC["minimum_grace_minutes"], grace_minutes)
     minutes = min(D(SPEC["nominal_su"])*60/rate, D(SPEC["hard_su"])*60/rate-grace,
                   D(SPEC["max_wall_minutes"]), D(max_minutes))
@@ -222,7 +224,8 @@ def tools_config(account):
 def batch_args(plan):
     minutes = plan["budget"]["wall_minutes"]
     hours, mins = divmod(minutes, 60)
-    return ["sbatch", "--clusters="+SPEC["cluster"], "--partition="+SPEC["partition"],
+    qos = ["--qos="+SPEC["qos"]] if "qos" in SPEC else []
+    return ["sbatch", "--clusters="+SPEC["cluster"], "--partition="+SPEC["partition"], *qos,
             "--constraint="+SPEC["constraint"], "--account="+plan["account"], "--job-name="+JOB_NAME,
             "--nodes=1", "--ntasks=1", "--cpus-per-task="+str(SPEC["cpus"]), "--mem="+str(SPEC["memory_gib"])+"G",
             "--gres=gpu:1", "--no-requeue", f"--time={hours//24}-{hours%24:02}:{mins:02}:00",
@@ -245,6 +248,8 @@ def verify_job(plan, job, *, running=False):
     expected = {"JobId":str(plan["job_id"]), "JobName":JOB_NAME, "Partition":SPEC["partition"],
                 "Account":plan["account"], "Requeue":"0", "Comment":plan["token"],
                 "WorkDir":str(ROOT), "JobState":"RUNNING" if running else "PENDING"}
+    if "qos" in SPEC:
+        expected["QOS"] = SPEC["qos"]
     for key, value in expected.items():
         if job.get(key) != value:
             raise ValueError(f"job {key}={job.get(key)!r}; expected {value!r}")
