@@ -1,6 +1,7 @@
 #include "pdnqp/solver.hpp"
 #include "adaptive_penalty.hpp"
 #include "equality_polish.hpp"
+#include "equality_face.hpp"
 #include "inner_solver.hpp"
 #include "scaling.hpp"
 #include <algorithm>
@@ -76,6 +77,96 @@ void test_equality_polish() {
     check(audit() == EqualityAcceptance::none && budget.passes == passes + 1, "expired audit skips work");
 }
 
+void test_first_inner_average() {
+    // The first accepted trial projects a feasible 1e16 warm start onto 1.
+    // In double precision, adding (1 - 1e16) back to 1e16 gives zero.
+    auto p = make(1, {}, {2e16}, 0, {}, {}, 0, {1}, {infinity});
+    Settings settings;
+    settings.ruiz_sweeps = 0;
+    Cpu device;
+    Arena<Cpu> arena(device);
+    InnerSolver<Cpu> inner(arena, p, 1, settings);
+    double x = 1e16, center = 0;
+    inner.equilibrate(nullptr);
+    inner.start(&x, nullptr, &center, nullptr, nullptr, p.c.data(), nullptr,
+                p.lower.data(), p.upper.data(), 1);
+    inner.trial();
+    check(inner.control->accepted == 1 && inner.current.w[0] == 1 && inner.current.Hw[0] == 1,
+          "first trial must land on the lower bound");
+    check(inner.averaged.w[0] == inner.current.w[0] && inner.averaged.Hw[0] == inner.current.Hw[0],
+          "unit-weight average must preserve the accepted point and its sparse product");
+}
+
+void test_equality_face_start() {
+    // A multiplier that fits the first variable also induces a huge gradient
+    // on the fixed variable. The remaining free gradient still exceeds the
+    // pre-fit tolerance, even though the inflated relative scale would pass.
+    auto inflated = make(3, {}, {-1, 0, 0.02}, 1, {{0, 0, 0.001}, {0, 1, 1e6}},
+                         {0}, 1, {-infinity, 0, -infinity}, {infinity, 0, infinity});
+    Settings strict;
+    strict.equality_face_polish_steps = 8;
+    Vector multipliers(1, 0);
+    Residuals residuals;
+    Budget allowance{Clock::now(), infinity, 16};
+    std::int64_t steps = 0;
+    check(!fit_equality_face_multipliers(inflated, {0, 0, 0}, multipliers, strict, allowance, steps, residuals) &&
+              multipliers[0] == 0 && steps > 0, "a multiplier fit cannot pass by enlarging the relative tolerance");
+    auto p = make(2, {}, {1, -1}, 1, {{0, 0, 1}, {0, 1, -1}}, {-2}, 1, {-2, -2}, {2, 2});
+    Settings s;
+    s.equality_face_polish_steps = 8;
+    Budget budget{Clock::now(), infinity, 1};
+    std::int64_t iterations = 0;
+    Start accepted;
+    Residuals checked;
+    check(!try_equality_face_start(p, s, budget, iterations, accepted, checked) &&
+              accepted.x.empty() && budget.passes == 1,
+          "the face trial respects the work cap and discards unfinished candidates");
+    budget.pass_limit = 20;
+    check(try_equality_face_start(p, s, budget, iterations, accepted, checked) &&
+              accepted.x == Vector({-1, 1}) && checked.passes(s.abs_tol, s.rel_tol) &&
+              evaluate(p, accepted.x, accepted.lambda).passes(s.abs_tol, s.rel_tol),
+          "a signed row displacement and fitted interior multipliers certify the original QP");
+    // The proposed row correction violates a second equality. Keep the last
+    // verified point and skip the multiplier fit on this infeasible primal.
+    p.A = SparseMatrix::from_entries(2, 2, {{0, 0, 1}, {0, 1, -1}, {1, 0, 1}});
+    p.equalities = 2;
+    p.b.push_back(0);
+    auto passes = budget.passes;
+    check(!try_equality_face_start(p, s, budget, iterations, accepted, checked) &&
+              accepted.x == Vector({-1, 1}) && budget.passes == passes + 1,
+          "all original equalities must pass at the new primal point");
+}
+
+void test_curvature_objective_scaling(Backend backend) {
+    auto p = make(2, {{0, 0, -5}, {0, 1, 2}, {1, 0, 2}, {1, 1, 4}}, {1, 2},
+                  2, {{0, 0, 0.25}, {1, 1, 4}}, {0, 0}, 2, {-100, -100}, {100, 100});
+    p.constant = 7;
+    Settings s;
+    const Vector zero{0, 0};
+    check(scale_problem(p, zero, s).objective_scale == 0.5, "gradient-only objective scaling");
+    s.curvature_objective_scaling = 1;
+    auto scaled = scale_problem(p, zero, s);
+    const double factor = 1.0 / 22; // D=(2, 1/2), so the first absolute Hessian row sums to 22.
+    check(scaled.objective_scale == factor && scaled.problem.constant == 7 * factor &&
+              scaled.problem.c[0] == 2 * factor && scaled.problem.c[1] == factor,
+          "curvature scaling transforms all objective terms with the same factor");
+    auto qx = scaled.problem.Q.multiply({1, 1});
+    check(std::abs(qx[0] + 18 * factor) < 1e-14 && std::abs(qx[1] - 3 * factor) < 1e-14,
+          "curvature norm uses the Ruiz-scaled full symmetric Hessian");
+    check(scale_problem(p, {10, 0}, s).objective_scale == 1.0 / 98,
+          "a large warm-start gradient still sets the objective scale");
+    p.Q = SparseMatrix::from_entries(2, 2, {});
+    p.c = {0, 0};
+    check(scale_problem(p, zero, s).objective_scale == 1, "zero curvature and gradient keep a unit scale");
+
+    auto stiff = make(2, {{0, 0, 1e8}, {1, 1, 1}}, {0, -1}, 0, {}, {}, 0,
+                      {-infinity, -infinity}, {infinity, infinity});
+    s.outer_limit = 5;
+    auto result = solve(stiff, s, backend);
+    check(result.status == Status::outer_limit && !result.residuals.passes(s.abs_tol, s.rel_tol),
+          "curvature scaling verifies stationarity in original units");
+}
+
 void test_certified_proximal_shift() {
     // Give Lanczos a starting vector orthogonal to the negative eigenspace.
     std::mt19937_64 rng(2026);
@@ -91,6 +182,93 @@ void test_certified_proximal_shift() {
     auto scaled = scale_problem(p, {0, 0}, settings);
     auto image = inner_hessian(scaled.problem, scaled.inverse_gamma).multiply({u0, u1});
     check(u0 * image[0] + u1 * image[1] > 0, "certified shift handles a missed negative eigenspace");
+}
+
+void test_equality_face_repair() {
+    // Only the positive signed gradient matters at the upper bound. A
+    // multiplier correction can satisfy the free and one-sided conditions.
+    auto signed_rows = make(2, {}, {-2, -2}, 1, {{0, 0, 1}, {0, 1, 1}}, {1}, 1,
+                            {-infinity, 0}, {infinity, 1});
+    Settings projection;
+    projection.equality_dual_projection_sweeps = 8;
+    Vector projected_lambda{0};
+    Residuals projected_residuals;
+    std::int64_t projected_sweeps = 0;
+    Budget short_budget{Clock::now(), infinity, 2};
+    check(!project_equality_multipliers(signed_rows, {0, 1}, projected_lambda, projection, short_budget,
+                                        projected_sweeps, projected_residuals) && projected_lambda[0] == 0,
+          "incomplete multiplier projection preserves the input and respects its budget");
+    Budget fit_budget{Clock::now(), infinity, 16};
+    check(project_equality_multipliers(signed_rows, {0, 1}, projected_lambda, projection, fit_budget,
+                                       projected_sweeps, projected_residuals) && projected_sweeps > 0 &&
+              evaluate(signed_rows, {0, 1}, projected_lambda).passes(projection.abs_tol, projection.rel_tol),
+          "cyclic multiplier projections satisfy signed stationarity on the full equality model");
+    auto p = make(3, {{0, 0, 2}, {1, 1, 2}, {2, 2, -4}}, {1, -1, 1},
+                  1, {{0, 0, 1}}, {1}, 1, {0, -2, 0}, {3, 2, 1});
+    const Vector start{1, 0, 0}, zero{0};
+    Vector x = start, lambda = zero;
+    Settings s;
+    s.equality_face_polish_steps = 8;
+    std::int64_t iterations = 0;
+    Residuals verified;
+    Budget budget{Clock::now(), infinity, 40};
+    auto repair = [&] { return polish_equality_face(p, x, lambda, s, budget, iterations, verified); };
+    check(repair() && verified.passes(s.abs_tol, s.rel_tol) && evaluate(p, x, lambda).passes(s.abs_tol, s.rel_tol),
+          "a feasible equality point can recover projected stationarity on bounded columns");
+    check(x == Vector({1, 0.5, 0}) && std::abs(lambda[0] + 3) < 1e-12,
+          "face repair preserves constrained coordinates and stationary concave box endpoints");
+    x = start;
+    lambda = zero;
+    budget.passes = 0;
+    budget.pass_limit = 2;
+    verified.stationarity = 123;
+    check(!repair() && x == start && lambda == zero && verified.stationarity == 123 &&
+              budget.passes <= budget.pass_limit,
+          "exhausted coordinate repair preserves the caller's state");
+    p.Q = SparseMatrix::from_entries(3, 3, {{0, 0, 2}, {2, 2, -4}});
+    p.upper[1] = infinity;
+    budget.pass_limit = 60;
+    check(!repair() && x == start && lambda == zero && verified.stationarity == 123,
+          "a linear coordinate with an unbounded descent direction cannot commit a repair");
+}
+
+void test_stationary_start(Backend backend) {
+    auto p = make(2, {{0, 0, 2}}, {-4, 0}, 1, {{0, 0, 1}}, {1}, 1,
+                  {-2, 3}, {2, 3});
+    Settings s;
+    s.eliminate_fixed_variables = 1;
+    s.original_coordinate_stop = 1;
+    s.kkt_pass_limit = 2;
+    auto warm = solve(p, s, backend, {{1, 3}, {2}});
+    stationary(warm, s.abs_tol);
+    check(warm.outer_calls == 0 && warm.kkt_passes == 2 && warm.x == Vector({1, 3}) &&
+              warm.lambda == Vector({2}) && std::abs(warm.objective + 3) < 1e-12,
+          "certified warm start keeps the supplied multipliers and lifted objective");
+    s.kkt_pass_limit = 0;
+    check(solve(p, s, backend, {{1, 3}, {2}}).status == Status::pass_limit,
+          "the initial KKT audit respects the pass budget");
+    // The small nonzero gradient at zero already meets the requested accuracy.
+    p = make(1, {{0, 0, -1}}, {3e-7}, 0, {}, {}, 0, {-1}, {1});
+    s.abs_tol = s.rel_tol = 1e-6;
+    s.kkt_pass_limit = 1;
+    auto cold = solve(p, s, backend);
+    check(cold.status == Status::stationary && cold.outer_calls == 0 && cold.inner_iterations == 0 &&
+              cold.x == Vector({0}) && cold.residuals.stationarity == 3e-7,
+          "a loose first subproblem cannot displace an accepted zero start");
+    s.abs_tol = s.rel_tol = 1e-8;
+    check(solve(p, s, backend).status == Status::pass_limit,
+          "a tighter requested accuracy rejects the same initial point");
+
+    // The cost scale makes the scaled multiplier tiny on a clearly slack
+    // original row. Fixed-variable stationarity alone cannot detect it.
+    p = make(1, {}, {1e12}, 1, {{0, 0, 1}}, {0}, 0, {1}, {1});
+    s.kkt_pass_limit = 2;
+    check(solve(p, s, backend, {{1}, {-1}}).status == Status::pass_limit,
+          "original complementarity is required before accepting a starting point");
+    s.kkt_pass_limit = 1;
+    auto outside = solve(p, s, backend, {{2}, {0}});
+    check(outside.status == Status::pass_limit && outside.residuals.primal == 1,
+          "an out-of-box start must satisfy full original feasibility");
 }
 
 void test_slack_multiplier_repair(Backend backend) {
@@ -179,6 +357,10 @@ void test_tolerance_cadence(Backend backend) {
 }
 
 void test_adaptive_penalties(Backend backend) {
+    check(increased_penalty(2, 1, 10, 1.1, 3, false) == 2 &&
+              increased_penalty(2, 1, 10, 1.1, 3, true) == 2.2 &&
+              increased_penalty(2, 1, 10, 1.1, 2.1, true) == 2.1,
+          "uniform growth reaches smaller eligible rows and respects the cap");
     PenaltyStall stall;
     check(!stall.observe(4, 2, 0.75) && !stall.observe(3.8, 2, 0.75) && stall.observe(3.6, 2, 0.75),
           "a stall requires a full window");
@@ -218,6 +400,10 @@ void test_adaptive_penalties(Backend backend) {
     check(watched.adaptive_row_increases >= watched.adaptive_penalty_updates &&
               watched.adaptive_penalty_updates > 0 && !watched.adaptive_penalty_start_used,
           "a persistently underweighted equality should trigger row recovery");
+    s.uniform_penalty_growth = 1;
+    check(solve(two_rows, s, backend).adaptive_row_increases == 0,
+          "an eligible row that already grew needs no adaptive recovery");
+    s.uniform_penalty_growth = 0;
     s.penalty_balance_limit = 1e-12;
     check(solve(two_rows, s, backend).adaptive_row_increases == 0,
           "the stationarity guard can veto growth on a stalled row");
@@ -225,13 +411,34 @@ void test_adaptive_penalties(Backend backend) {
     s.penalty_stall_window = 16;
     check(solve(two_rows, s, backend).adaptive_row_increases == 0,
           "an incomplete observation window cannot trigger row recovery");
+
+    // A strongly scaled objective makes this slack row's solver-space
+    // multiplier small while its original multiplier stays near -100.
+    auto fixed = make(2, {{0, 0, 1e8}}, {0, 0}, 1, {{0, 1, 1}}, {0}, 0, {-1, 1}, {1, 1});
+    s = Settings{};
+    s.curvature_objective_scaling = 1;
+    s.penalty_cap = 1e-10;
+    s.outer_limit = 2;
+    Start slack_start{{0, 1}, {-100}};
+    auto blocked = solve(fixed, s, backend, slack_start);
+    check(blocked.status == Status::outer_limit && blocked.lambda[0] < -1,
+          "a small scaled multiplier cannot hide original inequality complementarity");
+    s.repair_slack_multipliers = 1;
+    auto repaired = solve(fixed, s, backend, slack_start);
+    check(repaired.status == Status::stationary && repaired.slack_multipliers_repaired && repaired.lambda[0] == 0,
+          "slack multiplier repair verifies complementarity in original units");
 }
 } // namespace
 int main(int argc, char** argv) {
     try {
         test_equality_polish();
+        test_equality_face_repair();
+        test_equality_face_start();
+        test_first_inner_average();
         test_certified_proximal_shift();
         auto backend = argc == 2 && std::string(argv[1]) == "cuda" ? Backend::cuda : Backend::cpu;
+        test_curvature_objective_scaling(backend);
+        test_stationary_start(backend);
         test_slack_multiplier_repair(backend);
         test_feasibility_forcing(backend);
         test_tolerance_cadence(backend);
@@ -278,6 +485,9 @@ int main(int argc, char** argv) {
         result = solve(mixed, s, backend, {{-2, 4}, {1, -3}});
         stationary(result, 1e-7);
         check(result.outer_calls > full.outer_calls, "inner cap continues the same subproblem");
+        check(result.inner_continuations > 0 && result.completed_outer_updates == full.completed_outer_updates &&
+                  result.outer_calls == result.inner_continuations + result.completed_outer_updates,
+              "resuming an unfinished subproblem does not count as a completed outer update");
         check(result.inner_tolerance_updates == full.inner_tolerance_updates && full.inner_tolerance_updates > 0,
               "continuing an unfinished inner solve must not advance the tolerance schedule");
         s.inner_limit = 40000;

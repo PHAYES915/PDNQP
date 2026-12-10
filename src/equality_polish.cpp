@@ -109,10 +109,8 @@ Vector multiplier_step(const SparseMatrix& T, Vector u, int steps, Budget& budge
     }
     return step;
 }
-} // namespace
-
-EqualityAcceptance audit_equality_point(const Problem& p, const Vector& x, Vector& lambda,
-                                        const Settings& s, Budget& budget, std::int64_t& iterations) {
+EqualityAcceptance fit_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
+                                   Budget& budget, std::int64_t& iterations, int steps, Residuals* face_result) {
     if (!p.equalities || p.equalities != p.A.rows || !take_pass(budget))
         return EqualityAcceptance::none;
     const auto at = p.A.transpose();
@@ -120,36 +118,50 @@ EqualityAcceptance audit_equality_point(const Problem& p, const Vector& x, Vecto
     auto r = residuals_from_products(p, x, lambda, ax, qx, atl);
     if (budget.expired())
         return EqualityAcceptance::none;
-    if (r.passes(s.abs_tol, s.rel_tol))
+    if (r.passes(s.abs_tol, s.rel_tol)) {
+        if (face_result)
+            *face_result = r;
         return EqualityAcceptance::original_point;
-    if (!s.equality_dual_polish_steps || r.primal > s.abs_tol + s.rel_tol * r.primal_scale ||
-        !std::isfinite(r.stationarity))
+    }
+    if (!steps || r.primal > s.abs_tol + s.rel_tol * r.primal_scale || !std::isfinite(r.stationarity))
         return EqualityAcceptance::none;
 
-    // Hold x fixed. Solve T delta = -(Qx+c+A'lambda)_free / ||A_:j||_2.
-    // A bounded coordinate may acquire a projected residual even though it
-    // contributed no equation here. Every trial is checked on ALL coordinates.
+    // Solve for a multiplier correction at fixed x. A strictly interior
+    // coordinate requires zero gradient. At a bound, also fit a gradient
+    // whose sign causes a projected violation beyond the stopping tolerance.
+    const double target = s.abs_tol + s.rel_tol * r.dual_scale;
     SparseMatrix T{0, p.A.rows, {0}, {}, {}};
     Vector rhs;
     for (int j = 0; j < at.rows; ++j) {
         int first = at.offsets[j], end = at.offsets[j + 1];
-        if (std::isfinite(p.lower[j]) || std::isfinite(p.upper[j]) || first == end)
+        if (first == end)
             continue;
+        const double gradient = qx[j] + p.c[j] + atl[j];
+        if (face_result) {
+            const bool can_decrease = x[j] - p.lower[j] > target;
+            const bool can_increase = p.upper[j] - x[j] > target;
+            if (!(can_decrease && can_increase) && !(can_decrease && gradient > target) &&
+                !(can_increase && gradient < -target))
+                continue;
+        } else if (std::isfinite(p.lower[j]) || std::isfinite(p.upper[j])) {
+            continue;
+        }
         double norm = 0;
         for (int k = first; k < end; ++k)
             norm = std::hypot(norm, at.values[k]);
         if (!(norm > 0) || !std::isfinite(norm))
             continue;
-        const double scale = std::max(norm, 1e-12);
+        // Face fitting preserves the absolute gradient scale of weak columns.
+        const double scale = std::max(norm, face_result ? 1.0 : 1e-12);
         for (int k = first; k < end; ++k) {
             T.indices.push_back(at.indices[k]);
             T.values.push_back(at.values[k] / scale);
         }
         T.offsets.push_back(int(T.values.size()));
         ++T.rows;
-        rhs.push_back(-(qx[j] + p.c[j] + atl[j]) / scale);
+        rhs.push_back(-gradient / scale);
     }
-    auto step = multiplier_step(T, std::move(rhs), s.equality_dual_polish_steps, budget, iterations);
+    auto step = multiplier_step(T, std::move(rhs), steps, budget, iterations);
     if (step.empty())
         return EqualityAcceptance::none;
     Vector trial(lambda.size());
@@ -159,11 +171,145 @@ EqualityAcceptance audit_equality_point(const Problem& p, const Vector& x, Vecto
         for (std::size_t i = 0; i < trial.size(); ++i)
             trial[i] = lambda[i] + fraction * step[i];
         auto checked = residuals_from_products(p, x, trial, ax, qx, at.multiply(trial));
-        if (checked.passes(s.abs_tol, s.rel_tol) && !budget.expired()) {
+        if (checked.passes(s.abs_tol, s.rel_tol) && (!face_result || checked.stationarity <= target) &&
+            !budget.expired()) {
             lambda.swap(trial);
+            if (face_result)
+                *face_result = checked;
             return EqualityAcceptance::polished_multipliers;
         }
     }
     return EqualityAcceptance::none;
+}
+} // namespace
+
+EqualityAcceptance audit_equality_point(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
+                                        Budget& budget, std::int64_t& iterations) {
+    return fit_multipliers(p, x, lambda, s, budget, iterations, s.equality_dual_polish_steps, nullptr);
+}
+
+bool fit_equality_face_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
+                                   Budget& budget, std::int64_t& iterations, Residuals& checked) {
+    if (!s.equality_face_polish_steps)
+        return false;
+    return fit_multipliers(p, x, lambda, s, budget, iterations, std::min(s.equality_face_polish_steps, p.A.rows),
+                           &checked) != EqualityAcceptance::none;
+}
+
+bool project_equality_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
+                                  Budget& budget, std::int64_t& sweeps, Residuals& checked) {
+    if (s.equality_dual_projection_sweeps <= 0 || !p.equalities || p.equalities != p.A.rows || !take_pass(budget))
+        return false;
+    const auto at = p.A.transpose();
+    const auto ax = p.A.multiply(x), qx = p.Q.multiply(x);
+    auto initial = residuals_from_products(p, x, lambda, ax, qx, at.multiply(lambda));
+    if (!std::isfinite(initial.stationarity) || !std::isfinite(initial.dual_scale) ||
+        !std::isfinite(initial.primal) || initial.primal > s.abs_tol + s.rel_tol * initial.primal_scale)
+        return false;
+    const double target = s.abs_tol + s.rel_tol * initial.dual_scale;
+    const double margin = 0.99 * target;
+    // Equilibrate multiplier directions in the subspace visible to nonfixed variables.
+    Vector row_factor(p.A.rows, 0);
+    for (int i = 0; i < p.A.rows; ++i) {
+        double norm = 0;
+        for (int k = p.A.offsets[i]; k < p.A.offsets[i + 1]; ++k) {
+            int j = p.A.indices[k];
+            if (p.lower[j] != p.upper[j])
+                norm += std::abs(p.A.values[k]);
+        }
+        if (norm > 0 && std::isfinite(norm))
+            row_factor[i] = 1 / norm;
+    }
+    Vector norm_squared(p.Q.rows, 0);
+    std::vector<int> columns;
+    for (int j = 0; j < at.rows; ++j) {
+        if (x[j] - p.lower[j] <= target && p.upper[j] - x[j] <= target)
+            continue;
+        for (int k = at.offsets[j]; k < at.offsets[j + 1]; ++k) {
+            double entry = at.values[k] * row_factor[at.indices[k]];
+            norm_squared[j] += entry * entry;
+        }
+        if (norm_squared[j] > 0 && std::isfinite(norm_squared[j]))
+            columns.push_back(j);
+    }
+    if (columns.empty())
+        return false;
+    Vector trial = lambda;
+    for (int sweep = 0; sweep < s.equality_dual_projection_sweeps; ++sweep) {
+        if (budget.passes + 2 > budget.pass_limit || !take_pass(budget))
+            break;
+        ++sweeps;
+        for (std::size_t index = 0; index < columns.size(); ++index) {
+            int j = columns[sweep % 2 == 0 ? index : columns.size() - 1 - index];
+            double gradient = qx[j] + p.c[j];
+            for (int k = at.offsets[j]; k < at.offsets[j + 1]; ++k)
+                gradient += at.values[k] * trial[at.indices[k]];
+            // If a bound is farther than target, it cannot absorb a gradient
+            // pointing towards it. Project lambda onto that signed half-space.
+            double error = 0;
+            if (x[j] - p.lower[j] > target && gradient > margin)
+                error = gradient - margin;
+            else if (p.upper[j] - x[j] > target && gradient < -margin)
+                error = gradient + margin;
+            if (error == 0)
+                continue;
+            const double step = error / norm_squared[j];
+            for (int k = at.offsets[j]; k < at.offsets[j + 1]; ++k) {
+                int i = at.indices[k];
+                trial[i] -= step * (at.values[k] * row_factor[i]) * row_factor[i];
+            }
+        }
+        // Verify at powers of two, at the requested cap and before the last
+        // available verification pass. Each check uses a fresh full A'lambda.
+        int done = sweep + 1;
+        if ((done & (done - 1)) && done < s.equality_dual_projection_sweeps && budget.passes + 2 <= budget.pass_limit)
+            continue;
+        if (!take_pass(budget))
+            break;
+        auto residuals = residuals_from_products(p, x, trial, ax, qx, at.multiply(trial));
+        if (residuals.passes(s.abs_tol, s.rel_tol) && residuals.stationarity <= target && !budget.expired()) {
+            lambda.swap(trial);
+            checked = residuals;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool try_equality_face_start(const Problem& p, const Settings& s, Budget& budget, std::int64_t& iterations,
+                             Start& accepted, Residuals& checked) {
+    if (!s.equality_face_polish_steps || !p.equalities || p.equalities != p.A.rows || budget.expired() ||
+        budget.passes + 1 > budget.pass_limit)
+        return false;
+    int row = -1;
+    for (int i = 0; i < p.A.rows; ++i) {
+        if (p.b[i] == 0)
+            continue;
+        if (row >= 0)
+            return false;
+        row = i;
+    }
+    if (row < 0)
+        return false;
+    double row_norm = 0;
+    for (int k = p.A.offsets[row]; k < p.A.offsets[row + 1]; ++k)
+        row_norm += std::abs(p.A.values[k]);
+    if (!(row_norm > 0) || !std::isfinite(row_norm))
+        return false;
+
+    // This is the minimum infinity-norm displacement satisfying the one
+    // violated equality at zero. Other rows can rule it out in the full test.
+    Start trial{Vector(p.Q.rows, 0), Vector(p.A.rows, 0)};
+    double extent = p.b[row] / row_norm;
+    for (int k = p.A.offsets[row]; k < p.A.offsets[row + 1]; ++k)
+        if (p.A.values[k] != 0)
+            trial.x[p.A.indices[k]] = std::copysign(1.0, p.A.values[k]) * extent;
+    for (int j = 0; j < p.Q.rows; ++j)
+        if (!std::isfinite(trial.x[j]) || trial.x[j] < p.lower[j] || trial.x[j] > p.upper[j])
+            return false;
+    if (!fit_equality_face_multipliers(p, trial.x, trial.lambda, s, budget, iterations, checked))
+        return false;
+    accepted = std::move(trial);
+    return true;
 }
 } // namespace pdnqp

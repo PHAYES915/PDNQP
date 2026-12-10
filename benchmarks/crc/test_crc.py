@@ -16,6 +16,8 @@ from unittest.mock import patch
 import campaign as c
 import control as ctl
 from run_cutest import attempts
+from models import load_model
+from work_budget import probe
 
 
 class Billing(unittest.TestCase):
@@ -132,6 +134,26 @@ def event(cell, stage, status="stationary", outcome="KKT", seconds=3):
 
 
 class Scoring(unittest.TestCase):
+    def test_passing_cutoff_point_is_not_a_solution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "optimum.qp"
+            path.write_text("PDNQP1 1 0 0 1 0\n0\n0\n-1\n1\n0 0 1\n")
+            model, point = load_model(path), Path(tmp) / "point.json"
+            args = c.SimpleNamespace(solver=Path("solver"), time_limit=60, backend="cpu", config=None)
+            native = dict(status="pass_limit", seconds=0.01, outer_calls=1, inner_iterations=0,
+                          rejected_steps=0, kkt_passes=1, gamma=1, primal_scale=1, dual_scale=1)
+
+            def cutoff(*args, **kwargs):
+                point.write_text(json.dumps(dict(x=[0], **{"lambda": []}, certificate=[])))
+                return subprocess.CompletedProcess(args, 0, json.dumps(native), "")
+
+            with patch("subprocess.run", side_effect=cutoff):
+                result = next(attempts(args, path, "standard", model, point, stop_step=1))
+                self.assertEqual((result["primal"], result["stationarity"], result["outcome"]), (0, 0, "F"))
+                result = probe(args.solver, path, model, point, "cpu", 1e-4, 1, 60, None, [])
+                self.assertTrue(result["checked_point"])
+                self.assertEqual(result["outcome"], "F")
+
     def test_censor_retry_external_rejection_and_real_timeout(self):
         cell=c.Cell("HS44","standard")
         cell.apply(event(cell,"coverage","campaign_cutoff","F",None))

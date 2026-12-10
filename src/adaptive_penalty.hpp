@@ -23,7 +23,9 @@ struct PenaltyStall {
 };
 
 // Equation (17) after the active-row and previous-residual tests.
-PD_HD inline double proportional_penalty(double before, double magnitude, double worst, double growth, double cap) {
-    return minimum(cap, before * maximum(1, growth * magnitude / worst));
+PD_HD inline double increased_penalty(double before, double magnitude, double worst, double growth,
+                                      double cap, bool uniform) {
+    const double factor = uniform ? growth : maximum(1, growth * magnitude / worst);
+    return minimum(cap, before * factor);
 }
 } // namespace pdnqp

@@ -72,11 +72,15 @@ struct Settings {
     double penalty_stall_fraction = 0.75; // Remaining fraction of the reference violation that counts as progress.
     double penalty_start_concentration = 0.5; // Minimum share of squared violation from one row. Zero disables.
     double penalty_balance_limit = 10; // Largest stationarity/feasibility error ratio permitting extra growth.
+    int uniform_penalty_growth = 0; // Give each row passing (17)'s progress test the full configured increase.
+    int curvature_objective_scaling = 0; // Include the column-scaled Hessian infinity norm in objective scaling.
+    int equality_face_polish_steps = 0; // Max LSQR steps per original-coordinate equality candidate. Zero disables.
+    int equality_dual_projection_sweeps = 0; // Max cyclic projections on multiplier conditions per feasible-point audit.
     void validate() const;
 };
 
 enum class Backend { cpu, cuda };
-enum class EqualityAcceptance { none, original_point, polished_multipliers };
+enum class EqualityAcceptance { none, original_point, polished_multipliers, face_start, face_polish, dual_projection };
 enum class Status {
     stationary,
     primal_infeasible,
@@ -110,6 +114,8 @@ struct Result {
     std::int64_t inner_tolerance_updates = 0; // Evaluations of the adaptive rule in Section 3.2.4.
     bool adaptive_penalty_start_used = false;
     std::int64_t adaptive_penalty_updates = 0, adaptive_row_increases = 0;
+    std::int64_t completed_outer_updates = 0, inner_continuations = 0, equality_face_attempts = 0;
+    std::int64_t dual_projection_sweeps = 0;
 };
 
 Problem read_problem(const std::string& path);

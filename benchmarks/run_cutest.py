@@ -119,7 +119,7 @@ def attempts(args, path, profile, model, solution, *, start_step=0, stop_step=8,
             else:
                 valid, rp, rd = kkt(model, x, lam, external_tol)
                 record.update(primal=rp, stationarity=rd)
-                if valid:
+                if valid and status == "stationary":
                     Q, c, _, _, _, _, _, constant = model
                     record.update(outcome="KKT", objective=float(constant+x@(0.5*(Q@x)+c)))
         except subprocess.TimeoutExpired as error:

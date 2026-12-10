@@ -51,6 +51,10 @@ const std::map<std::string, int Settings::*> int_options{
     {"inner_limit", &Settings::inner_limit},
     {"inner_tolerance_update_interval", &Settings::inner_tolerance_update_interval},
     {"adaptive_penalties", &Settings::adaptive_penalties},
+    {"uniform_penalty_growth", &Settings::uniform_penalty_growth},
+    {"curvature_objective_scaling", &Settings::curvature_objective_scaling},
+    {"equality_face_polish_steps", &Settings::equality_face_polish_steps},
+    {"equality_dual_projection_sweeps", &Settings::equality_dual_projection_sweeps},
     {"penalty_stall_window", &Settings::penalty_stall_window},
     {"anderson_memory", &Settings::anderson_memory},
     {"ruiz_sweeps", &Settings::ruiz_sweeps},
@@ -72,6 +76,17 @@ const std::map<std::string, int Settings::*> int_options{
 std::string trim(const std::string& s) {
     auto left = s.find_first_not_of(" \t\r\n");
     return left == std::string::npos ? "" : s.substr(left, s.find_last_not_of(" \t\r\n") - left + 1);
+}
+const char* acceptance_name(pdnqp::EqualityAcceptance acceptance) {
+    using A = pdnqp::EqualityAcceptance;
+    switch (acceptance) {
+    case A::original_point: return "original_point";
+    case A::polished_multipliers: return "polished_multipliers";
+    case A::face_start: return "face_start";
+    case A::face_polish: return "face_polish";
+    case A::dual_projection: return "dual_projection";
+    default: return "none";
+    }
 }
 void set(Settings& s, const std::string& line) {
     auto pos = line.find('=');
@@ -187,6 +202,8 @@ int main(int argc, char** argv) {
         std::cout << std::setprecision(17) << "{\"status\":\"" << name(r.status) << "\",\"backend\":\""
                   << (backend == pdnqp::Backend::cpu ? "cpu" : "cuda") << "\",\"seconds\":" << r.seconds
                   << ",\"outer_calls\":" << r.outer_calls << ",\"inner_iterations\":" << r.inner_iterations
+                  << ",\"completed_outer_updates\":" << r.completed_outer_updates
+                  << ",\"inner_continuations\":" << r.inner_continuations
                   << ",\"rejected_steps\":" << r.rejected_steps << ",\"kkt_passes\":" << r.kkt_passes
                   << ",\"inner_tolerance_updates\":" << r.inner_tolerance_updates
                   << ",\"adaptive_penalty_start_used\":" << (r.adaptive_penalty_start_used ? "true" : "false")
@@ -194,12 +211,11 @@ int main(int argc, char** argv) {
                   << ",\"adaptive_row_increases\":" << r.adaptive_row_increases
                   << ",\"equality_audits\":" << r.equality_audits
                   << ",\"dual_polish_iterations\":" << r.dual_polish_iterations
+                  << ",\"equality_face_attempts\":" << r.equality_face_attempts
+                  << ",\"dual_projection_sweeps\":" << r.dual_projection_sweeps
                   << ",\"slack_multiplier_repair_attempts\":" << r.slack_multiplier_repair_attempts
                   << ",\"slack_multipliers_repaired\":" << (r.slack_multipliers_repaired ? "true" : "false")
-                  << ",\"equality_acceptance\":\""
-                  << (r.equality_acceptance == pdnqp::EqualityAcceptance::original_point ? "original_point" :
-                      r.equality_acceptance == pdnqp::EqualityAcceptance::polished_multipliers ?
-                          "polished_multipliers" : "none") << '"'
+                  << ",\"equality_acceptance\":\"" << acceptance_name(r.equality_acceptance) << '"'
                   << ",\"objective\":";
         number(std::cout, r.objective);
         std::cout << ",\"gamma\":";

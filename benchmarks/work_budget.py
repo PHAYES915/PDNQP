@@ -36,9 +36,15 @@ def probe(solver, path, model, point, backend, tol, passes, seconds, config, ove
         valid = certificate(model, status, direction, min(1e-7, tol))
         outcome = {"primal_infeasible": "PI", "dual_infeasible": "DI"}[status] if valid else "F"
     else:
-        valid, primal, stationarity = kkt(model, np.asarray(data["x"], dtype=float),
-                                         np.asarray(data["lambda"], dtype=float), tol)
-        outcome = "KKT" if valid and status != "numerical_error" else "F"
+        x = np.asarray(data["x"], dtype=float)
+        valid, primal, stationarity = kkt(model, x, np.asarray(data["lambda"], dtype=float), tol)
+        outcome = "KKT" if valid and status == "stationary" else "F"
+        result["checked_point"] = bool(valid)
+        result["checked_primal"] = float(primal) if math.isfinite(primal) else None
+        result["checked_stationarity"] = float(stationarity) if math.isfinite(stationarity) else None
+        if outcome == "KKT":
+            Q, c = model[:2]
+            result["checked_objective"] = float(model[-1] + x @ (0.5 * (Q @ x) + c))
         # Use the independent residuals and the solver's original-coordinate
         # scales for diagnostics. Only kkt() decides acceptance.
         scales = result["primal_scale"], result["dual_scale"]
@@ -48,7 +54,7 @@ def probe(solver, path, model, point, backend, tol, passes, seconds, config, ove
             if math.isfinite(error / tol):
                 score = error / tol
         result["tolerance_multiple"] = score
-    result["outcome"] = outcome
+    result["outcome"] = outcome if result["seconds"] < seconds else "F"
     return result
 
 

@@ -132,6 +132,18 @@ ScaledProblem scale_problem(const Problem& original, const Vector& x0, const Set
     double size = 1;
     for (int i = 0; i < p.Q.rows; ++i)
         size = std::max(size, std::abs(out.column[i] * (gradient[i] + p.c[i])));
+    if (s.curvature_objective_scaling) {
+        // A small gradient at the start says little about the curvature of a
+        // quadratic. Include the infinity norm after the Ruiz column map.
+        for (int i = 0; i < p.Q.rows; ++i) {
+            double row_sum = 0;
+            for (int k = p.Q.offsets[i]; k < p.Q.offsets[i + 1]; ++k)
+                row_sum += std::abs(p.Q.values[k] * (out.column[i] * out.column[p.Q.indices[k]]));
+            size = std::max(size, row_sum);
+        }
+        if (!std::isfinite(size))
+            throw std::runtime_error("nonfinite objective scaling norm");
+    }
     out.objective_scale = 1 / size;
     for (int i = 0; i < p.Q.rows; ++i) {
         p.c[i] *= out.column[i] * out.objective_scale;

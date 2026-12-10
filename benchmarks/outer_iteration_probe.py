@@ -22,8 +22,8 @@ BUILD = ROOT / "build/outer-iteration-diagnosis"
 SETTINGS = json.loads((ROOT / "benchmarks/crc/experiment.json").read_text())["solver_settings"]
 
 
-def build():
-    BUILD.mkdir(exist_ok=True, parents=True)
+def build(directory=BUILD):
+    directory.mkdir(exist_ok=True, parents=True)
     outer = (SOURCE / "outer_solver.cpp").read_text()
     hooks = {
         '#include "outer_residuals.hpp"': '#include "outer_residuals.hpp"\n#include "outer_iteration_trace.hpp"\n#include <cstdio>',
@@ -32,7 +32,8 @@ def build():
             '        if (!new_problem) ++trace.continuations;\n        if (new_problem) {\n            ++trace.starts;',
         '        if (norms.v[7] <= complementarity_target) {':
             '''        trace.observe(point, original, scaled.column, scaled.row, scale, sigma, reconstructed,
-                      kkt, norms, s, center_abs, center_rel, inner_abs, call + 1, budget);
+                      kkt, norms, s, center_abs, center_rel, inner_abs, inner_rel, feasibility_floor,
+                      old_residual, have_previous_update, call + 1, budget);
         if (norms.v[7] <= complementarity_target) {''',
         '        const bool track_rows =':
             '''        const bool grow_original_rows = trace.mode == "grow-violated-rows" && reconstructed.primal > original_target;
@@ -41,9 +42,9 @@ def build():
                 (!primal_feasible || reconstructed.primal > original_target);
         const bool track_rows =''',
         '''                if (active[i] && magnitude > threshold * absolute(old_residual[i]))
-                    sigma[i] = proportional_penalty(before, magnitude, worst, growth, cap);''':
+                    sigma[i] = increased_penalty(before, magnitude, worst, growth, cap, uniform);''':
             '''                if (active[i] && magnitude > threshold * absolute(old_residual[i])) {
-                    double increase = maximum(1, growth * magnitude / worst);
+                    double increase = uniform ? growth : maximum(1, growth * magnitude / worst);
                     if (grow_original_rows) {
                         double distance = (ax[i] - b[i]) / row_scale[i];
                         double violation = i < eq ? absolute(distance) : maximum(0, -distance);
@@ -63,9 +64,9 @@ def build():
         if outer.count(old) != 1:
             raise ValueError(f"source no longer matches diagnostic hook: {old}")
         outer = outer.replace(old, new)
-    copy = BUILD / "outer_observed.cpp"
+    copy = directory / "outer_observed.cpp"
     copy.write_text(outer)
-    binary = BUILD / ("outer-probe.exe" if os.name == "nt" else "outer-probe")
+    binary = directory / ("outer-probe.exe" if os.name == "nt" else "outer-probe")
     cmd = ["g++", "-std=c++17", "-O3", "-I" + str(SOURCE), "-I" + str(ROOT / "include"),
            "-I" + str(ROOT / "benchmarks"), SOURCE / "problem.cpp", SOURCE / "scaling.cpp",
            SOURCE / "inner_solver.cpp", copy, SOURCE / "equality_polish.cpp", SOURCE / "main.cpp", "-o", binary]
@@ -139,10 +140,11 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--binary", type=Path, help="reuse an instrumented executable")
+    parser.add_argument("--build-dir", type=Path, default=BUILD)
     args = parser.parse_args()
     if min(args.workers, args.passes) <= 0:
         parser.error("workers and passes must be positive")
-    binary = args.binary.resolve() if args.binary else build()
+    binary = args.binary.resolve() if args.binary else build(args.build_dir.resolve())
     args.output.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(args.workers) as pool:
         list(pool.map(lambda task: run(binary, args.output, task, args.passes), args.tasks))

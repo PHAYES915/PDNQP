@@ -37,6 +37,11 @@ struct OriginalCoordinates {
     const double *column, *inverse_row, *inverse_gradient, *c, *b, *lower, *upper;
     const double *fixed_gradient, *fixed_image;
     double linear_cost_norm;
+    double cost_scale_for_complementarity = 0;
+
+    PD_HD double row_image(double scaled_ax, int i) const {
+        return scaled_ax * inverse_row[i] + (fixed_image ? fixed_image[i] : 0);
+    }
 
     // Section 4.1. Reuse Ax, Qx and A'lambda by undoing the maps in (12).
     // Fixed columns contribute a constant to each row and free gradient.
@@ -44,9 +49,7 @@ struct OriginalCoordinates {
     PD_HD Maxima<4> residuals(const OuterPoint& point, int i) const {
         double primal = 0, primal_scale = 1, dual = 0, dual_scale = linear_cost_norm;
         if (i < point.rows) {
-            double ax = point.ax[i] * inverse_row[i];
-            if (fixed_image)
-                ax += fixed_image[i];
+            double ax = row_image(point.ax[i], i);
             double slack = ax - b[i];
             primal = i < point.equalities ? absolute(slack) : maximum(0, -slack);
             primal_scale = finite(ax) ? maximum(1, maximum(absolute(ax), absolute(b[i]))) : infinity;
@@ -74,6 +77,13 @@ struct OuterAndOriginalResiduals {
     PD_HD Maxima<12> operator()(int i) const {
         auto scaled = point(i);
         auto original = coordinates.residuals(point, i);
+        // Curvature scaling can make a large physical multiplier tiny in solver units.
+        if (coordinates.cost_scale_for_complementarity > 0 && i >= point.equalities && i < point.rows) {
+            double ax = coordinates.row_image(point.ax[i], i);
+            double slack = (ax - coordinates.b[i]) / maximum(1, maximum(absolute(ax), absolute(coordinates.b[i])));
+            double lambda = (point.lambda[i] / coordinates.inverse_row[i]) / coordinates.cost_scale_for_complementarity;
+            scaled.v[7] = maximum(scaled.v[7], minimum(-lambda, slack));
+        }
         return {{scaled.v[0], scaled.v[1], scaled.v[2], scaled.v[3], scaled.v[4], scaled.v[5], scaled.v[6],
                  scaled.v[7], original.v[0], original.v[1], original.v[2], original.v[3]}};
     }

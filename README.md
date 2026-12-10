@@ -40,6 +40,23 @@ The CPU and CUDA builds compile the same inner and outer algorithms. Each inner 
 
 ## Configuration and reproduction choices
 
+The solver checks the starting primal point and projected multipliers before the first inner QP. A candidate must pass the original-model feasibility, stationarity and inequality complementarity checks within the work budget. A verified zero start can therefore return with zero outer updates. The JSON counters `completed_outer_updates` and `inner_continuations` distinguish completed subproblems from calls that resumed an unfinished inner solve.
+
+The following opt-in settings address distinct causes of slow outer convergence.
+
+- `uniform_penalty_growth=1` gives every active row passing the existing progress test the full `penalty_growth` increase. With the default proportional rule and growth of 1.1, an eligible row below 90.9% of the normalizing residual can receive no increase. Both rules honor the feasibility guard and penalty cap.
+- `curvature_objective_scaling=1` includes the infinity norm of the column-scaled Hessian in the objective-scale denominator. This accounts for curvature when the starting gradient is small. The solver verifies stationary candidates in original coordinates, including inequality complementarity.
+- `equality_face_polish_steps=N` enables a CPU correction on equality-only problems. From the default zero start, a single nonzero equality right-hand side yields a candidate of minimum infinity norm for that row. During an otherwise primal-feasible solve, the solver can move box coordinates absent from every equality along objective-decreasing directions. It fits equality multipliers on interior coordinates and violated bound conditions using at most N LSQR steps per attempt. A successful candidate must pass the full original checks. Failed trials consume budget and the next outer step resumes from its previous state. The JSON field `equality_acceptance` identifies `face_start` and `face_polish`; `equality_face_attempts` counts the late attempts.
+- `equality_dual_projection_sweeps=N` enables a separate CPU multiplier fit on feasible equality-constrained points. It keeps the primal point fixed and cyclically projects the multipliers onto the signed gradient conditions for the variable bounds. This can satisfy inequalities that a least-squares fit tries to drive to equality. Each sweep and full verification uses the shared pass and time budgets. `dual_projection_sweeps` counts completed sweeps across attempts, and `equality_acceptance=dual_projection` identifies a successful fit.
+
+For example, this CPU command uses the combined policy tested on high-accuracy NCVXQP5.
+
+```sh
+pdnqp-solve benchmark-data/NCVXQP5.qp --backend cpu --set abs_tol=1e-6 --set rel_tol=1e-6 --set center_tolerance_floor=1 --set uniform_penalty_growth=1 --set curvature_objective_scaling=1 --set equality_face_polish_steps=300 --set equality_dual_polish_steps=30
+```
+
+On STNQP1, uniform growth alone improved both accuracy profiles. On BLOWEYA at standard accuracy, equality polishing alone accepted a startup candidate. Combined growth and scaling regressed on BLOCKQP1. The paired driver applies the same structural settings and original-model checker as the CUTEst campaign. [CPU comparison driver](benchmarks/outer_convergence.py)
+
 On equality-only problems, `--set original_equality_audit=1` checks the original KKT conditions when a feasible outer iterate stalls near the requested tolerance. `--set equality_dual_polish_steps=30` also tries a bounded CPU least-squares correction for the multipliers using normalized columns of the original constraint matrix. Both options default to zero. Each attempt counts against the solver's walltime and sparse-work limits. A correction keeps the primal point fixed and must pass the full original-coordinate test, including any presolved variables and bounds.
 
 The outer-solver comparisons use three opt-in settings.

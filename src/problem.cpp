@@ -145,8 +145,13 @@ void Settings::validate() const {
                 unit(center_rate) && anderson_memory >= 0 && ruiz_sweeps >= 0,
             "invalid outer updates");
     require(inner_tolerance_update_interval > 0, "inner_tolerance_update_interval must be positive");
+    require(equality_face_polish_steps >= 0, "equality_face_polish_steps must be nonnegative");
+    require(equality_dual_projection_sweeps >= 0, "equality_dual_projection_sweeps must be nonnegative");
     require(penalty_stall_window > 0, "penalty_stall_window must be positive");
     require(adaptive_penalties == 0 || adaptive_penalties == 1, "adaptive_penalties must be 0 or 1");
+    require(uniform_penalty_growth == 0 || uniform_penalty_growth == 1, "uniform_penalty_growth must be 0 or 1");
+    require(curvature_objective_scaling == 0 || curvature_objective_scaling == 1,
+            "curvature_objective_scaling must be 0 or 1");
     require(positive(penalty_stall_fraction) && penalty_stall_fraction < 1,
             "penalty_stall_fraction must be between zero and one, exclusively");
     require(penalty_start_concentration >= 0 && penalty_start_concentration <= 1,

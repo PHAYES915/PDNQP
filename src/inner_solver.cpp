@@ -17,7 +17,9 @@ PD_HD inline double scaled_hessian_entry(const InnerData& a, const double* sigma
 }
 PD_HD inline void commit_component(double& current, double& mean, double trial, double alpha) {
     current = trial;
-    mean += alpha * (trial - mean);
+    // The first trial after initialization or a restart carries the entire
+    // weight. Subtracting a much larger old value can erase the accepted one.
+    mean = alpha == 1 ? trial : mean + alpha * (trial - mean);
 }
 
 // Section 3.3.3, (23)-(25). Inner dual sign is opposite the outer sign.
