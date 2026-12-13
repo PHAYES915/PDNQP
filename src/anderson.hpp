@@ -40,9 +40,9 @@ template <class B> class Anderson {
         count = next = 0;
         have_last = false;
     }
-    void apply(const double* input, double* output, int first_inequality, AndersonMetric metric) {
+    bool apply(const double* input, double* output, int first_inequality, AndersonMetric metric) {
         if (!capacity)
-            return;
+            return false;
         auto f = residual, prev_f = last_f, prev_g = last_g;
         bool has_difference = have_last;
         auto df = delta_f[next], dg = delta_g[next];
@@ -57,7 +57,7 @@ template <class B> class Anderson {
         });
         have_last = true;
         if (!has_difference)
-            return;
+            return false;
         next = (next + 1) % capacity;
         count = std::min(capacity, count + 1);
         int slot = 0;
@@ -80,7 +80,7 @@ template <class B> class Anderson {
         }
         double residual_sq = products[slot].v[0];
         if (!(scale > 0) || !std::isfinite(scale) || !std::isfinite(residual_sq))
-            return;
+            return false;
         // Scale-relative Tikhonov regularization stabilizes dependent differences.
         for (int i = 0; i < count; ++i)
             gram[i * count + i] += ridge * scale;
@@ -90,7 +90,7 @@ template <class B> class Anderson {
                 for (int k = 0; k < j; ++k)
                     value -= gram[i * count + k] * gram[j * count + k];
                 if (i == j && !(value > 0))
-                    return;
+                    return false;
                 gram[i * count + j] = i == j ? std::sqrt(value) : value / gram[j * count + j];
             }
             for (int j = 0; j < i; ++j)
@@ -116,12 +116,13 @@ template <class B> class Anderson {
         const double step_sq = read_scalar(device, dots).v[0];
         if (!std::isfinite(step_sq) || !(step_sq <= max_gain * max_gain * residual_sq)) {
             clear();
-            return;
+            return false;
         }
         device.each(size, [=] PD_HD(int i) {
             double trial = output[i] - step[i];
             output[i] = i < first_inequality ? trial : minimum(trial, 0);
         });
+        return true;
     }
     void dot(const double* a, const double* b, int slot) {
         device.reduce(size, dots + slot, [=] PD_HD(int i) { return Sums<1>{{a[i] * b[i]}}; });

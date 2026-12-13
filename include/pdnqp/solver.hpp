@@ -82,11 +82,23 @@ struct Settings {
     double stalled_row_growth = 0; // Zero disables. Otherwise a factor > 1 at a stalled row, once per window.
     int multiplier_fit_sweeps = 0; // Bounded original-coordinate multiplier fitting, including inequalities.
     int outer_trace_interval = 0; // Sample completed multiplier updates. Zero avoids the diagnostic reductions.
+    int scaled_primal_mass = 0; // Use the scaled H and B column sums alone.
+    int consistent_dual_start = 0; // Use the negative projected AL multiplier at the warm-start x.
+    int persist_primal_weight = 0, min_weight_epoch = 0;
+    double step_recovery = 0; // Fractional growth on a safe accepted trial, capped at the base step.
+    int tighten_on_center_move = 0, original_feasibility_guard = 0, original_complementarity = 0;
+    int balance_penalty_growth = 0, stalled_row_batch = 0, penalty_stall_passes = 0;
+    int stall_eligibility = 0; // Preserve an ineligible row's window and recognize stale slack.
+    int stalled_slack_clear = 0; // Clear persistently slack multipliers on feasible iterates.
+    int active_set_fit = 0, multiplier_fit_stall_checks = 0;
+    double multiplier_fit_ratio = 16;
+    int feasibility_polish_sweeps = 0; // Bounded box/equality restoration with full KKT verification.
     void validate() const;
 };
 
 enum class Backend { cpu, cuda };
-enum class EqualityAcceptance { none, original_point, polished_multipliers, face_start, face_polish, dual_projection, multiplier_fit };
+enum class EqualityAcceptance { none, original_point, polished_multipliers, face_start, face_polish, dual_projection,
+                                multiplier_fit, feasibility_polish };
 enum class Status {
     stationary,
     primal_infeasible,
@@ -111,6 +123,11 @@ struct OuterSample {
     std::int64_t update, passes, penalty_updates, boosted_rows, fit_attempts, fit_sweeps;
     double seconds, primal_ratio, dual_ratio, complementarity_ratio;
     double multiplier_inf, multiplier_step_inf, sigma_mean, sigma_max, sigma_min;
+    double inner_abs = 0, inner_rel = 0, ratio18 = 0, primal_weight_exit = 0, step_factor_exit = 0;
+    double fit_ratio_at_attempt = 0;
+    std::int64_t accepted_this_update = 0, rejected_this_update = 0, restarts_this_update = 0;
+    std::int64_t equilibrations = 0, audit_transposes = 0, slack_clears = 0, slack_reactivations = 0;
+    bool center_moved = false, anderson_applied = false, penalties_changed = false, fit_success = false;
 };
 struct Result {
     Status status = Status::outer_limit;
@@ -128,6 +145,9 @@ struct Result {
     std::int64_t completed_outer_updates = 0, inner_continuations = 0, equality_face_attempts = 0;
     std::int64_t dual_projection_sweeps = 0;
     std::int64_t penalty_updates = 0, boosted_rows = 0, multiplier_fit_attempts = 0, multiplier_fit_sweeps = 0;
+    std::int64_t equilibrations = 0, audit_transposes = 0, slack_clears = 0, slack_reactivations = 0;
+    std::int64_t balanced_skips = 0, feasibility_attempts = 0, feasibility_sweeps = 0, fit_sweep_attempts = 0;
+    std::int64_t inner_restarts = 0, center_moves = 0, anderson_steps = 0;
     std::vector<OuterSample> outer_trace;
 };
 

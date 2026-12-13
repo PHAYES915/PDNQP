@@ -148,6 +148,16 @@ void Settings::validate() const {
     require(equality_face_polish_steps >= 0, "equality_face_polish_steps must be nonnegative");
     require(equality_dual_projection_sweeps >= 0, "equality_dual_projection_sweeps must be nonnegative");
     require(penalty_stall_window > 0, "penalty_stall_window must be positive");
+    for (int flag : {scaled_primal_mass, consistent_dual_start, persist_primal_weight, tighten_on_center_move,
+                     original_feasibility_guard, original_complementarity, balance_penalty_growth,
+                     stalled_row_batch, stalled_slack_clear, stall_eligibility, active_set_fit})
+        require(flag == 0 || flag == 1, "experimental switches must be 0 or 1");
+    require(penalty_stall_passes >= 0 && min_weight_epoch >= 0 && multiplier_fit_stall_checks >= 0 &&
+                feasibility_polish_sweeps >= 0, "negative observation or polish limit");
+    require(step_recovery >= 0 && step_recovery <= 1 && positive(multiplier_fit_ratio),
+            "invalid step recovery or multiplier fit ratio");
+    require(stalled_row_growth || !(stalled_slack_clear || stalled_row_batch || penalty_stall_passes || stall_eligibility),
+            "stall controls require stalled_row_growth");
     require(stalled_row_growth == 0 || (std::isfinite(stalled_row_growth) && stalled_row_growth > 1),
             "stalled_row_growth must be zero or a finite number above one");
     require(!adaptive_penalties || !stalled_row_growth, "choose one row recovery policy");

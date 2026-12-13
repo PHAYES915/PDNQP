@@ -476,6 +476,76 @@ void test_anderson_metric() {
           "metric Anderson retains the gain safeguard and sign projection");
 }
 
+void test_audit_updates(Backend backend) {
+    RowProgress history;
+    auto observe = [&](bool eligible, int pass, int window = 2, int pass_window = 0) {
+        return history.floor(3, 2, 5, 5, 0, -1, true, 1, 0.01, 0, 10, window, 0.75,
+                             eligible, pass, pass_window);
+    };
+    check(observe(true, 0) == 3 && observe(false, 1) == 3 && observe(false, 2) == 3 &&
+              observe(true, 3) == 6 && observe(true, 4) == 3, "an ineligible update retains mature row history");
+    history = {};
+    for (int k = 0; k < 4; ++k)
+        check(observe(true, k * 200, 16, 500) == 3, "pass fallback still requires four observations");
+    check(observe(true, 800, 16, 500) == 6, "expensive windows can mature by pass count");
+    Settings s;
+    s.feasibility_polish_sweeps = 16;
+    auto p = make(2, {}, {0, 0}, 1, {{0, 0, 1}, {0, 1, 2}}, {2}, 1, {0, 0}, {0, 3});
+    Budget budget{Clock::now(), infinity, 3};
+    budget.full = &p;
+    Residuals checked;
+    std::int64_t steps = 0;
+    Start trial{{0, 0}, {0}};
+    check(!restore_equalities(p, trial, s, budget, steps, checked) && budget.passes <= 3 && !steps,
+          "reserve verification work before an LSQR correction");
+    budget.pass_limit = 40;
+    check(restore_equalities(p, trial, s, budget, steps, checked) && trial.x[0] == 0 &&
+              evaluate(p, trial.x, trial.lambda).passes(s.abs_tol, s.rel_tol) &&
+              steps <= 16 && budget.transposes == 1, "restore equality with fixed column and reuse full transpose");
+    auto bad = make(1, {{0, 0, 2}}, {0}, 1, {{0, 0, 1}}, {1}, 1, {-2}, {2});
+    trial = {{0}, {0}};
+    check(!restore_equalities(bad, trial, s, budget, steps, checked),
+          "a feasible LSQR trial that loses stationarity cannot commit");
+    // The first correction can only use row 1. An unrestricted denominator
+    // would leave 1.0025 times the target after that single sweep.
+    auto mixed = make(1, {}, {1.04 * (s.abs_tol + s.rel_tol)}, 2, {{0, 0, -1}, {1, 0, 1}},
+                      {0, 0}, 0, {-10}, {10});
+    s.multiplier_fit_sweeps = 1;
+    s.active_set_fit = 1;
+    s.multiplier_fit_stall_checks = 3;
+    Vector lambda{0, 0};
+    budget.pass_limit = 100;
+    check(fit_active_multipliers(mixed, {0}, lambda, s, budget, steps, checked) && lambda[0] == 0 &&
+              lambda[1] < 0, "fit excludes the blocked positive direction");
+    auto slack = make(1, {}, {0}, 1, {{0, 0, 100}}, {-0.004}, 0, {0}, {0});
+    s = Settings{};
+    s.stalled_row_growth = 2;
+    s.stall_eligibility = s.stalled_slack_clear = s.stalled_row_batch = 1;
+    s.penalty_stall_window = 2;
+    s.outer_trace_interval = 1;
+    s.outer_limit = 10;
+    s.anderson_memory = 0;
+    s.original_complementarity = s.original_feasibility_guard = s.tighten_on_center_move = 1;
+    s.consistent_dual_start = s.persist_primal_weight = s.scaled_primal_mass = 1;
+    s.min_weight_epoch = 16;
+    s.step_recovery = 0.05;
+    s.stop_check_interval = 8;
+    auto run = solve(slack, s, backend, {{0}, {-1}});
+    check(run.status == Status::stationary && run.lambda[0] == 0 && run.slack_clears == 1 &&
+              run.equilibrations == 1 && !run.penalty_updates && run.outer_trace.size() == 5 &&
+              run.outer_trace.back().slack_clears == 1 && run.outer_trace.back().primal_weight_exit > 0 &&
+              run.outer_trace[0].inner_abs > 0 && run.outer_trace[0].accepted_this_update > 0 &&
+              run.anderson_steps == 0, "batched stale slack clear skips re-equilibration and records the event");
+    s.step_recovery = -1;
+    bool rejected = false;
+    try {
+        s.validate();
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    check(rejected, "reject invalid recovery rate");
+}
+
 void test_joint_updates(Backend backend) {
     RowProgress history;
     auto observe = [&](double sigma, double violation, double dual = 0) {
@@ -631,6 +701,7 @@ int main(int argc, char** argv) {
         test_anderson_metric();
         test_adaptive_penalties(backend);
         test_joint_updates(backend);
+        test_audit_updates(backend);
         Settings s;
         s.abs_tol = s.rel_tol = 1e-8;
         s.time_limit = 10;

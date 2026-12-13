@@ -10,10 +10,11 @@ import tarfile
 from row_shift_gpu import ROOT, model_for, schedule
 from row_shift_followup import schedule as followup
 from joint import PANELS as JOINT_PANELS, schedule as joint_trials
+from audit_target import PANEL as AUDIT_PANEL
 
 
 def freeze(destination, panel):
-    if panel in JOINT_PANELS:
+    if panel in JOINT_PANELS + (AUDIT_PANEL,):
         trials = list(joint_trials(panel))
         if sum(t["time_limit"] for t in trials) > 600:
             raise ValueError("Insufficient room for preparation and verification")
@@ -29,7 +30,7 @@ def freeze(destination, panel):
         "configs/fixed-equalities.cfg", "crc/solver_policy.py", "crc/experiment.json",
         "crc/row_shift_gpu.py", "crc/row_shift_followup.py", "crc/row_shift_gpu.sbatch",
         "crc/row_shift_worker.py", "crc/package_row_shift_gpu.py", "crc/joint.py",
-        "crc/joint_report.py", "crc/joint_report.html")]
+        "crc/joint_report.py", "crc/joint_report.html", "crc/audit_target.py")]
     entries = {p.relative_to(ROOT).as_posix(): p.read_bytes().replace(b"\r\n", b"\n") for p in files}
     for name in sorted(models):
         path, _, _ = model_for(ROOT / "benchmark-data", name)
@@ -55,6 +56,6 @@ def freeze(destination, panel):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--panel", choices=("paired", "followup", "kernels", *JOINT_PANELS), required=True)
+    parser.add_argument("--panel", choices=("paired", "followup", "kernels", *JOINT_PANELS, AUDIT_PANEL), required=True)
     args = parser.parse_args()
     freeze(args.destination, args.panel)

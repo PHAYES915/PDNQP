@@ -13,6 +13,8 @@
 namespace {
 using pdnqp::Settings;
 const std::map<std::string, double Settings::*> real_options{
+    {"step_recovery", &Settings::step_recovery},
+    {"multiplier_fit_ratio", &Settings::multiplier_fit_ratio},
     {"abs_tol", &Settings::abs_tol},
     {"rel_tol", &Settings::rel_tol},
     {"time_limit", &Settings::time_limit},
@@ -48,6 +50,21 @@ const std::map<std::string, double Settings::*> real_options{
     {"anderson_ridge", &Settings::anderson_ridge},
     {"anderson_max_gain", &Settings::anderson_max_gain}};
 const std::map<std::string, int Settings::*> int_options{
+    {"scaled_primal_mass", &Settings::scaled_primal_mass},
+    {"consistent_dual_start", &Settings::consistent_dual_start},
+    {"persist_primal_weight", &Settings::persist_primal_weight},
+    {"tighten_on_center_move", &Settings::tighten_on_center_move},
+    {"original_feasibility_guard", &Settings::original_feasibility_guard},
+    {"original_complementarity", &Settings::original_complementarity},
+    {"balance_penalty_growth", &Settings::balance_penalty_growth},
+    {"stalled_row_batch", &Settings::stalled_row_batch},
+    {"stalled_slack_clear", &Settings::stalled_slack_clear},
+    {"active_set_fit", &Settings::active_set_fit},
+    {"stall_eligibility", &Settings::stall_eligibility},
+    {"penalty_stall_passes", &Settings::penalty_stall_passes},
+    {"min_weight_epoch", &Settings::min_weight_epoch},
+    {"multiplier_fit_stall_checks", &Settings::multiplier_fit_stall_checks},
+    {"feasibility_polish_sweeps", &Settings::feasibility_polish_sweeps},
     {"certificate_polish_steps", &Settings::certificate_polish_steps},
     {"certificate_affine_polish_steps", &Settings::certificate_affine_polish_steps},
     {"outer_limit", &Settings::outer_limit},
@@ -92,6 +109,7 @@ const char* acceptance_name(pdnqp::EqualityAcceptance acceptance) {
     case A::face_polish: return "face_polish";
     case A::dual_projection: return "dual_projection";
     case A::multiplier_fit: return "multiplier_fit";
+    case A::feasibility_polish: return "feasibility_polish";
     default: return "none";
     }
 }
@@ -206,13 +224,21 @@ int main(int argc, char** argv) {
             file.exceptions(std::ios::failbit | std::ios::badbit);
             file << std::setprecision(17)
                  << "update,passes,seconds,primal_ratio,dual_ratio,complementarity_ratio,multiplier_inf,"
-                    "multiplier_step_inf,sigma_mean,sigma_max,sigma_min,penalty_updates,boosted_rows,fit_attempts,fit_sweeps\n";
+                    "multiplier_step_inf,sigma_mean,sigma_max,sigma_min,penalty_updates,boosted_rows,fit_attempts,fit_sweeps,"
+                    "inner_abs,inner_rel,ratio18,center_moved,anderson_applied,penalties_changed,equilibrations,"
+                    "accepted_this_update,rejected_this_update,restarts_this_update,primal_weight_exit,step_factor_exit,"
+                    "fit_ratio_at_attempt,fit_success,slack_clears,slack_reactivations,audit_transposes\n";
             for (const auto& t : r.outer_trace)
                 file << t.update << ',' << t.passes << ',' << t.seconds << ',' << t.primal_ratio << ','
                      << t.dual_ratio << ',' << t.complementarity_ratio << ',' << t.multiplier_inf << ','
                      << t.multiplier_step_inf << ',' << t.sigma_mean << ',' << t.sigma_max << ',' << t.sigma_min
                      << ',' << t.penalty_updates << ',' << t.boosted_rows << ',' << t.fit_attempts << ','
-                     << t.fit_sweeps << '\n';
+                     << t.fit_sweeps << ',' << t.inner_abs << ',' << t.inner_rel << ',' << t.ratio18 << ','
+                     << t.center_moved << ',' << t.anderson_applied << ',' << t.penalties_changed << ','
+                     << t.equilibrations << ',' << t.accepted_this_update << ',' << t.rejected_this_update << ','
+                     << t.restarts_this_update << ',' << t.primal_weight_exit << ',' << t.step_factor_exit << ','
+                     << t.fit_ratio_at_attempt << ',' << t.fit_success << ',' << t.slack_clears << ','
+                     << t.slack_reactivations << ',' << t.audit_transposes << '\n';
         }
         if (!solution.empty()) {
             std::ofstream file(solution);
@@ -236,6 +262,17 @@ int main(int argc, char** argv) {
                   << ",\"adaptive_penalty_updates\":" << r.adaptive_penalty_updates
                   << ",\"adaptive_row_increases\":" << r.adaptive_row_increases
                   << ",\"penalty_updates\":" << r.penalty_updates
+                  << ",\"equilibrations\":" << r.equilibrations
+                  << ",\"audit_transposes\":" << r.audit_transposes
+                  << ",\"slack_clears\":" << r.slack_clears
+                  << ",\"slack_reactivations\":" << r.slack_reactivations
+                  << ",\"balanced_skips\":" << r.balanced_skips
+                  << ",\"feasibility_attempts\":" << r.feasibility_attempts
+                  << ",\"feasibility_sweeps\":" << r.feasibility_sweeps
+                  << ",\"fit_sweep_attempts\":" << r.fit_sweep_attempts
+                  << ",\"inner_restarts\":" << r.inner_restarts
+                  << ",\"center_moves\":" << r.center_moves
+                  << ",\"anderson_steps\":" << r.anderson_steps
                   << ",\"boosted_rows\":" << r.boosted_rows
                   << ",\"multiplier_fit_attempts\":" << r.multiplier_fit_attempts
                   << ",\"multiplier_fit_sweeps\":" << r.multiplier_fit_sweeps

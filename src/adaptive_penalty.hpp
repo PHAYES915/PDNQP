@@ -45,10 +45,16 @@ struct RowProgress {
     PenaltyStall stall;
     bool slack = false;
     double start_penalty = 0;
+    std::int64_t start_pass = 0;
+    bool cleared = false;
 
     PD_HD double floor(double penalty, double factor, double distance, double image, double rhs,
                        double multiplier, bool equality, double primal_target, double comp_target,
-                       double dual_ratio, double balance, int window, double fraction) {
+                       double dual_ratio, double balance, int window, double fraction,
+                       bool eligible = true, std::int64_t passes = 0, int pass_window = 0,
+                       bool* fired = nullptr) {
+        if (fired)
+            *fired = false;
         bool excess = !equality && distance > 0;
         if (slack != excess)
             stall = {};
@@ -59,10 +65,17 @@ struct RowProgress {
             ratio = minimum(-multiplier, distance / scale) / comp_target;
         }
         const bool due = stall.observe(ratio, window, fraction);
-        if (stall.age == 0)
+        if (stall.age == 0) {
             start_penalty = penalty;
-        if (!due || !(dual_ratio <= balance * ratio))
+            start_pass = passes;
+        }
+        // Keep a mature observation until an eligible update. Long inner
+        // solves can exhaust a pass window before the update window.
+        const bool expensive = pass_window > 0 && stall.age >= 4 && passes - start_pass >= pass_window;
+        if (!eligible || !(due || expensive) || !(dual_ratio <= balance * ratio))
             return penalty;
+        if (fired)
+            *fired = true;
         // Credit every ordinary increase since this window started. Do not
         // compound a full extra factor on top of growth already received.
         stall = {};

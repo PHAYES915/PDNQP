@@ -38,6 +38,7 @@ struct OriginalCoordinates {
     const double *fixed_gradient, *fixed_image;
     double linear_cost_norm;
     double cost_scale_for_complementarity = 0;
+    bool original_only = false;
 
     PD_HD double row_image(double scaled_ax, int i) const {
         return scaled_ax * inverse_row[i] + (fixed_image ? fixed_image[i] : 0);
@@ -82,7 +83,7 @@ struct OuterAndOriginalResiduals {
             double ax = coordinates.row_image(point.ax[i], i);
             double slack = (ax - coordinates.b[i]) / maximum(1, maximum(absolute(ax), absolute(coordinates.b[i])));
             double lambda = (point.lambda[i] / coordinates.inverse_row[i]) / coordinates.cost_scale_for_complementarity;
-            scaled.v[7] = maximum(scaled.v[7], minimum(-lambda, slack));
+            scaled.v[7] = maximum(coordinates.original_only ? 0 : scaled.v[7], minimum(-lambda, slack));
         }
         return {{scaled.v[0], scaled.v[1], scaled.v[2], scaled.v[3], scaled.v[4], scaled.v[5], scaled.v[6],
                  scaled.v[7], original.v[0], original.v[1], original.v[2], original.v[3]}};

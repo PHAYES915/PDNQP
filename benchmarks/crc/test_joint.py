@@ -5,11 +5,42 @@ import tempfile
 import unittest
 
 import joint
+import audit_target
 import joint_report
 from package_row_shift_gpu import freeze
 
 
 class JointTests(unittest.TestCase):
+    def test_audit_target(self):
+        rows = list(joint.schedule(audit_target.PANEL))
+        self.assertEqual(len(rows), 52)
+        self.assertEqual(sum(r["time_limit"] for r in rows), 583)
+        self.assertEqual(len({r["problem"] for r in rows} - set(audit_target.TARGETS)), 5)
+        for name, _, _, extra in audit_target.CASES:
+            _, _, model = joint.model_for(joint.ROOT / "benchmark-data", name)
+            trials = [t for t in rows if t["problem"] == name]
+            self.assertEqual(len({(t["pass_cap"], t["time_limit"]) for t in trials}), 1)
+            timed = [t["arm"] for t in trials if t["phase"] == "time"]
+            self.assertEqual(timed, timed[::-1])
+            self.assertEqual(sorted(timed), ["candidate"] * 2 + ["previous"] * 2)
+            configs = {}
+            for trial in trials:
+                self.assertEqual(trial["interval"], 8 if trial["phase"] == "trace" else 0)
+                cfg, flags = joint.settings(model, trial)
+                options = dict(x.split("=") for x in flags)
+                self.assertEqual(len(flags), len(options))
+                if trial["arm"] == "previous":
+                    self.assertEqual((cfg, flags), joint.settings(model, dict(
+                        arm="joint", profile="standard", problem=name, interval=trial["interval"])))
+                options.pop("outer_trace_interval")
+                self.assertEqual(configs.setdefault(trial["arm"], options), options)
+            if extra and name in audit_target.TARGETS:
+                self.assertEqual(len(set(configs[extra].items()) ^ set(configs["candidate"].items())),
+                                 2 if extra == "short_fit" else 1)
+            if name == "LEUVEN7":
+                self.assertNotIn("uniform_penalty_growth", configs["candidate"])
+                self.assertEqual(configs[extra]["uniform_penalty_growth"], "1")
+
     def test_panels(self):
         lengths = (8, 54, 56, 107, 107)
         for name, length in zip(joint.PANELS, lengths):

@@ -182,6 +182,7 @@ template <class B> void InnerSolver<B>::equilibrate(const double* sigma) {
     }
     materialize(sigma);
     // Section 3.3.5, (28a,b). H is symmetric so its CSR row is also its column.
+    const bool weighted_mass = !settings.scaled_primal_mass;
     device.each(a.size, [=] PD_HD(int i) {
         double h_norm = 0, b_norm = 0, weighted = 0;
         for (int k = a.H.offsets[i]; k < a.H.offsets[i + 1]; ++k)
@@ -189,7 +190,7 @@ template <class B> void InnerSolver<B>::equilibrate(const double* sigma) {
         for (int k = a.Bt.offsets[i]; k < a.Bt.offsets[i + 1]; ++k) {
             double v = a.Bt.values[k];
             b_norm += absolute(v);
-            if (i < a.residual)
+            if (weighted_mass && i < a.residual)
                 weighted += sigma[a.Bt.indices[k]] * v * v;
         }
         double mass = h_norm + maximum(b_norm, sqrt(weighted));
@@ -206,10 +207,11 @@ template <class B> void InnerSolver<B>::equilibrate(const double* sigma) {
 template <class B>
 void InnerSolver<B>::start(const double* x, const double* ax, const double* center, const double* lambda,
                            const double* sigma, const double* c, const double* b, const double* lower,
-                           const double* upper, double shift) {
+                           const double* upper, double shift, bool same_scaling) {
     auto a = data;
     auto p = current;
     auto last_y = warm_dual;
+    const bool consistent = settings.consistent_dual_start;
     device.each(a.n, [=] PD_HD(int i) {
         p.w[i] = x[i] / a.column[i];
         a.cost[i] = a.column[i] * (c[i] - shift * center[i]);
@@ -230,7 +232,13 @@ void InnerSolver<B>::start(const double* x, const double* ax, const double* cent
         }
         int j = a.residual + i;
         p.w[j] = (ax[i] - slack) / a.column[j];
-        p.y[i] = last_y[i] / a.row[i];
+        double y0 = last_y[i];
+        if (consistent) {
+            double predicted = lambda[i] + sigma[i] * (ax[i] - b[i]);
+            if (finite(predicted))
+                y0 = i < a.eq ? -predicted : maximum(0, -predicted);
+        }
+        p.y[i] = y0 / a.row[i];
         a.cost[j] = lambda[i] * a.column[j];
         a.lower[j] = -infinity;
         a.upper[j] = infinity;
@@ -239,7 +247,9 @@ void InnerSolver<B>::start(const double* x, const double* ax, const double* cent
     device.multiply(a.H, p.w, p.Hw);
     device.multiply(a.B, p.w, p.Bw);
     device.multiply(a.Bt, p.y, p.Bty);
-    TrialControl initial{settings.initial_weight, 1, 1, 0, 0, 0, 0, 0, 0};
+    const double weight = settings.persist_primal_weight && same_scaling && host_control.weight > 0 &&
+                          std::isfinite(host_control.weight) ? host_control.weight : settings.initial_weight;
+    TrialControl initial{weight, 1, 1, 0, 0, 0, 0, 0, 0};
     host_control = initial;
     if (!trial_graph) {
         trial_graph = device.capture([this] { trial(); });
@@ -278,6 +288,7 @@ template <class B> void InnerSolver<B>::trial() {
     auto terms = energy;
     double safety = settings.step_safety, shrink = settings.step_shrink;
     int rejection_limit = settings.rejection_limit;
+    double recovery = settings.step_recovery;
     // PDQP.jl solver_gpu.jl primal and dual kernels, with (29)-(30) replacing
     // the scalar steps. Cached products make (31) cost no additional SpMV.
     device.each(a.size, [=] PD_HD(int i) {
@@ -332,6 +343,9 @@ template <class B> void InnerSolver<B>::trial() {
             return;
         }
         state->accept = 1;
+        // Only the next trial uses this larger step. It must still pass (31).
+        if (recovery && state->step_factor < 1 && movement_energy > 2 * terms->v[1])
+            state->step_factor = minimum(1, state->step_factor * (1 + recovery));
         state->average_weight = 2.0 / (state->epoch + 2);
         ++state->accepted;
         ++state->epoch;
@@ -425,10 +439,11 @@ template <class B> void InnerSolver<B>::restart(Point chosen) {
     auto length = movement;
     auto state = control;
     double smoothing = settings.weight_smoothing;
+    const int min_epoch = settings.min_weight_epoch;
     device.each(1, [=] PD_HD(int) {
         // Section 3.3.4, (26)-(27). Logs of squared distances avoid a ratio overflow.
         double primal = length->v[0], dual = length->v[1];
-        if (primal > 0 && dual > 0 && finite(primal) && finite(dual)) {
+        if (state->epoch >= min_epoch && primal > 0 && dual > 0 && finite(primal) && finite(dual)) {
             double log_ratio = 0.5 * (log(dual) - log(primal));
             state->weight = exp(smoothing * log_ratio + (1 - smoothing) * log(state->weight));
         }
@@ -505,8 +520,10 @@ template <class B> InnerStatus InnerSolver<B>::advance(double abs_tol, double re
                 set_point(averaged, current);
             return InnerStatus::converged;
         }
-        if (decision.action == CheckAction::restart)
+        if (decision.action == CheckAction::restart) {
+            ++restarts;
             restart_graph[decision.best]();
+        }
     }
     return InnerStatus::continued;
 }

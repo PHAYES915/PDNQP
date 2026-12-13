@@ -20,7 +20,7 @@ inline bool polish_equality_face(const Problem& p, Vector& x, Vector& lambda, co
     if (!take_pass())
         return false;
     const auto ax = p.A.multiply(x), original_qx = p.Q.multiply(x);
-    const auto initial = residuals_from_products(p, x, lambda, ax, original_qx, p.A.transpose().multiply(lambda));
+    const auto initial = residuals_from_products(p, x, lambda, ax, original_qx, budget.audit_transpose(p).multiply(lambda));
     if (!std::isfinite(initial.stationarity) || initial.primal > s.abs_tol + s.rel_tol * initial.primal_scale)
         return false;
     const double tolerance = s.abs_tol + s.rel_tol * initial.dual_scale;

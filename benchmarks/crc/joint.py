@@ -13,6 +13,7 @@ import tempfile
 from time import monotonic
 
 import numpy as np
+import audit_target
 from row_shift_gpu import ROOT, digest, gpu_inventory, model_for, options, probe
 from row_shift_followup import audit
 from models import manifest
@@ -51,6 +52,9 @@ LOCAL = ("cpu-standard", "cpu-high", "cpu-trace", "cpu-transfer", "cpu-extended"
 
 
 def schedule(panel):
+    if panel == audit_target.PANEL:
+        yield from audit_target.schedule()
+        return
     if panel not in PANELS + LOCAL:
         raise ValueError(panel)
     factorial = panel in ("joint-trace", "cpu-trace", "cpu-extended")
@@ -108,7 +112,9 @@ def settings(model, trial):
     config, flags = options(model, dict(trial, arm=reference))
     if config:
         config, flags = options(model, dict(trial, arm="projection-row-shift-metric"))
-    return config, flags + ARMS[trial["arm"]] + ["outer_trace_interval=" + str(trial["interval"])]
+    arm = "joint" if "phase" in trial else trial["arm"]
+    flags = flags + ARMS[arm] + ["outer_trace_interval=" + str(trial["interval"])]
+    return config, audit_target.settings(model, trial, flags) if "phase" in trial else flags
 
 
 def score(model, point, row):
@@ -276,7 +282,7 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=("run", "verify"))
     parser.add_argument("data", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--panel", choices=PANELS + LOCAL, required=True)
+    parser.add_argument("--panel", choices=PANELS + LOCAL + (audit_target.PANEL,), required=True)
     parser.add_argument("--solver", type=Path)
     parser.add_argument("--backend", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--workers", type=int, default=1)

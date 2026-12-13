@@ -2,6 +2,7 @@
 #include "execution.hpp"
 #include "scaling.hpp"
 #include <chrono>
+#include <optional>
 
 namespace pdnqp {
 using Clock = std::chrono::steady_clock;
@@ -9,6 +10,17 @@ struct Budget {
     Clock::time_point start;
     double seconds, pass_limit;
     std::int64_t passes = 0, accepted = 0, rejected = 0;
+    // Only the immutable full problem of this solve is eligible for reuse.
+    const Problem* full = nullptr;
+    std::optional<SparseMatrix> audit_at{};
+    std::int64_t transposes = 0;
+    const SparseMatrix& audit_transpose(const Problem& p) {
+        if (!audit_at || full != &p) {
+            audit_at = p.A.transpose();
+            ++transposes;
+        }
+        return *audit_at;
+    }
     bool expired() const { return std::chrono::duration<double>(Clock::now() - start).count() >= seconds; }
 };
 
@@ -47,7 +59,7 @@ template <class Backend> class InnerSolver {
     void equilibrate(const double* sigma);
     void start(const double* x, const double* ax, const double* center, const double* lambda,
                const double* sigma, const double* c, const double* b, const double* lower,
-               const double* upper, double shift);
+               const double* upper, double shift, bool same_scaling = false);
     InnerStatus advance(double abs_tol, double rel_tol, Budget&);
     void extract(double* x);
     void trial();
@@ -65,6 +77,7 @@ template <class Backend> class InnerSolver {
     double *reference_w, *reference_y, *warm_dual;
     TrialControl* control;
     TrialControl host_control{}; // Accepted/rejected counts at the last batch boundary.
+    std::int64_t restarts = 0;
     CheckControl* check;
     double last_abs_tol = -1, last_rel_tol = -1;
     CheckMetrics* metrics;

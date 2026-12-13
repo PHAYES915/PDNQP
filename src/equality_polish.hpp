@@ -8,8 +8,8 @@ struct Budget;
 // The wait runs on completed outer updates, never inner continuations.
 class MultiplierProgress {
   public:
-    bool due(std::int64_t update, double ratio) {
-        if (!(ratio >= 0 && ratio <= 16) || (update < next && ratio > threshold))
+    bool due(std::int64_t update, double ratio, double limit = 16) {
+        if (!(ratio >= 0 && ratio <= limit) || (update < next && ratio > threshold))
             return false;
         threshold = ratio > 1 ? 1 + (ratio - 1) / 2 : -1;
         next = update + delay;
@@ -66,4 +66,6 @@ bool project_equality_multipliers(const Problem&, const Vector& x, Vector& lambd
 // Project at fixed x on the full problem, constraining inequality signs and slack.
 bool fit_active_multipliers(const Problem&, const Vector& x, Vector& lambda, const Settings&,
                             Budget&, std::int64_t& sweeps, Residuals& checked);
+bool restore_equalities(const Problem&, Start& trial, const Settings&, Budget&,
+                        std::int64_t& sweeps, Residuals& checked);
 } // namespace pdnqp

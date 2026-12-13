@@ -59,8 +59,8 @@ double normalize(Vector& v) {
     return norm;
 }
 
-// LSQR (Paige and Saunders, 1982), started at zero. T has one normalized
-// stationarity equation per unbounded variable that the multipliers can affect.
+// LSQR (Paige and Saunders, 1982), started at zero. T holds either normalized
+// stationarity equations or weighted feasibility equations.
 // Each bidiagonalization step uses only T and T-transpose sparse products.
 Vector multiplier_step(const SparseMatrix& T, Vector u, int steps, Budget& budget, std::int64_t& iterations) {
     double beta = normalize(u);
@@ -113,7 +113,7 @@ EqualityAcceptance fit_multipliers(const Problem& p, const Vector& x, Vector& la
                                    Budget& budget, std::int64_t& iterations, int steps, Residuals* face_result) {
     if (!p.equalities || p.equalities != p.A.rows || !take_pass(budget))
         return EqualityAcceptance::none;
-    const auto at = p.A.transpose();
+    const auto& at = budget.audit_transpose(p);
     const auto ax = p.A.multiply(x), qx = p.Q.multiply(x), atl = at.multiply(lambda);
     auto r = residuals_from_products(p, x, lambda, ax, qx, atl);
     if (budget.expired())
@@ -196,12 +196,63 @@ bool fit_equality_face_multipliers(const Problem& p, const Vector& x, Vector& la
                            &checked) != EqualityAcceptance::none;
 }
 
+// Correct a stalled primal point in a private copy. LSQR resolves coupled
+// rows that alternate projections can leave almost unchanged. After clipping,
+// damp changes near bounds, without permanently freezing those variables.
+bool restore_equalities(const Problem& p, Start& trial, const Settings& s, Budget& budget,
+                        std::int64_t& sweeps, Residuals& checked) {
+    const int limit = s.feasibility_polish_sweeps;
+    if (!p.equalities || p.equalities != p.A.rows || !limit || !take_pass(budget))
+        return false;
+    auto& x = trial.x;
+    const auto atl = budget.audit_transpose(p).multiply(trial.lambda);
+    auto ax = p.A.multiply(x);
+    const auto initial = residuals_from_products(p, x, trial.lambda, ax, p.Q.multiply(x), atl);
+    const double dual_target = s.abs_tol + s.rel_tol * initial.dual_scale;
+    if (!(initial.stationarity <= dual_target) || !std::isfinite(dual_target))
+        return false;
+    Vector weights(x.size(), 1), rhs(ax.size());
+    const auto start = sweeps;
+    for (int stage = 0; stage < 4; ++stage) {
+        if (budget.expired() || budget.passes + 3 > budget.pass_limit || sweeps - start >= limit)
+            break;
+        for (int i = 0; i < p.A.rows; ++i)
+            rhs[i] = p.b[i] - ax[i];
+        auto matrix = p.A;
+        for (int j = 0; j < matrix.columns; ++j) {
+            const double room = std::min(x[j] - p.lower[j], p.upper[j] - x[j]);
+            if (p.lower[j] == p.upper[j])
+                weights[j] = 0;
+            else if (stage)
+                weights[j] = std::clamp(10 * room / std::max(1.0, std::abs(x[j])), 1e-4, 1.0);
+        }
+        for (std::size_t k = 0; k < matrix.values.size(); ++k)
+            matrix.values[k] *= weights[matrix.indices[k]];
+        const int remaining = limit - int(sweeps - start);
+        const int steps = 1 + (remaining - 1) / (4 - stage);
+        auto step = multiplier_step(matrix, rhs, steps, budget, sweeps);
+        if (step.empty() || !take_pass(budget))
+            return false;
+        for (std::size_t j = 0; j < x.size(); ++j)
+            x[j] = std::clamp(x[j] + weights[j] * step[j], p.lower[j], p.upper[j]);
+        ax = p.A.multiply(x);
+        auto candidate = residuals_from_products(p, x, trial.lambda, ax, p.Q.multiply(x), atl);
+        // Both the initial and current dual tolerances must pass. Keep lambda
+        // fixed throughout, including at eliminated columns of the full model.
+        if (candidate.passes(s.abs_tol, s.rel_tol) && candidate.stationarity <= dual_target && !budget.expired()) {
+            checked = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
                                 Budget& budget, std::int64_t& sweeps, Residuals& checked, bool active_fit) {
     const int limit = active_fit ? s.multiplier_fit_sweeps : s.equality_dual_projection_sweeps;
     if (limit <= 0 || !p.A.rows || (!active_fit && p.equalities != p.A.rows) || !take_pass(budget))
         return false;
-    const auto at = p.A.transpose();
+    const auto& at = budget.audit_transpose(p);
     const auto ax = p.A.multiply(x), qx = p.Q.multiply(x);
     auto initial = residuals_from_products(p, x, lambda, ax, qx, at.multiply(lambda));
     if (!std::isfinite(initial.stationarity) || !std::isfinite(initial.dual_scale) ||
@@ -214,6 +265,8 @@ static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambd
         return (ax[i] - p.b[i]) / std::max({1.0, std::abs(ax[i]), std::abs(p.b[i])});
     };
     Vector trial = lambda;
+    double measured = initial.stationarity, reference = measured;
+    int stalls = 0;
     auto verify = [&] {
         if (!take_pass(budget))
             return false;
@@ -221,6 +274,7 @@ static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambd
             if (trial[i] > 0 || std::min(-trial[i], slack(i)) > comp_target)
                 return false;
         auto residuals = residuals_from_products(p, x, trial, ax, qx, at.multiply(trial));
+        measured = residuals.stationarity;
         if (!residuals.passes(s.abs_tol, s.rel_tol) || residuals.stationarity > target || budget.expired())
             return false;
         lambda.swap(trial);
@@ -281,7 +335,22 @@ static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambd
                 error = gradient + margin;
             if (error == 0)
                 continue;
-            const double step = (active_fit ? 1.5 : 1.0) * error / norm_squared[j];
+            double denominator = norm_squared[j];
+            if (active_fit && s.active_set_fit && p.equalities < p.A.rows) {
+                // A multiplier on its sign bound cannot move in the positive
+                // direction. Exclude it from the correction's squared norm.
+                denominator = 0;
+                for (int k = at.offsets[j]; k < at.offsets[j + 1]; ++k) {
+                    int i = at.indices[k];
+                    if (i >= p.equalities && trial[i] == 0 && error * at.values[k] < 0)
+                        continue;
+                    double entry = at.values[k] * row_factor[i];
+                    denominator += entry * entry;
+                }
+                if (!(denominator > 0))
+                    continue;
+            }
+            const double step = (active_fit ? 1.5 : 1.0) * error / denominator;
             for (int k = at.offsets[j]; k < at.offsets[j + 1]; ++k) {
                 int i = at.indices[k];
                 trial[i] -= step * (at.values[k] * row_factor[i]) * row_factor[i];
@@ -296,6 +365,14 @@ static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambd
             continue;
         if (verify())
             return true;
+        if (active_fit && s.multiplier_fit_stall_checks) {
+            if (measured <= 0.9 * reference) {
+                reference = measured;
+                stalls = 0;
+            } else if (++stalls >= s.multiplier_fit_stall_checks) {
+                break;
+            }
+        }
     }
     return false;
 }
