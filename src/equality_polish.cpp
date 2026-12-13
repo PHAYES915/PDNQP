@@ -196,9 +196,10 @@ bool fit_equality_face_multipliers(const Problem& p, const Vector& x, Vector& la
                            &checked) != EqualityAcceptance::none;
 }
 
-bool project_equality_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
-                                  Budget& budget, std::int64_t& sweeps, Residuals& checked) {
-    if (s.equality_dual_projection_sweeps <= 0 || !p.equalities || p.equalities != p.A.rows || !take_pass(budget))
+static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
+                                Budget& budget, std::int64_t& sweeps, Residuals& checked, bool active_fit) {
+    const int limit = active_fit ? s.multiplier_fit_sweeps : s.equality_dual_projection_sweeps;
+    if (limit <= 0 || !p.A.rows || (!active_fit && p.equalities != p.A.rows) || !take_pass(budget))
         return false;
     const auto at = p.A.transpose();
     const auto ax = p.A.multiply(x), qx = p.Q.multiply(x);
@@ -208,9 +209,37 @@ bool project_equality_multipliers(const Problem& p, const Vector& x, Vector& lam
         return false;
     const double target = s.abs_tol + s.rel_tol * initial.dual_scale;
     const double margin = 0.99 * target;
+    const double comp_target = s.abs_tol + s.rel_tol;
+    auto slack = [&](int i) {
+        return (ax[i] - p.b[i]) / std::max({1.0, std::abs(ax[i]), std::abs(p.b[i])});
+    };
+    Vector trial = lambda;
+    auto verify = [&] {
+        if (!take_pass(budget))
+            return false;
+        for (int i = p.equalities; i < p.A.rows; ++i)
+            if (trial[i] > 0 || std::min(-trial[i], slack(i)) > comp_target)
+                return false;
+        auto residuals = residuals_from_products(p, x, trial, ax, qx, at.multiply(trial));
+        if (!residuals.passes(s.abs_tol, s.rel_tol) || residuals.stationarity > target || budget.expired())
+            return false;
+        lambda.swap(trial);
+        checked = residuals;
+        return true;
+    };
+    // Keep clearly slack multipliers at zero throughout the fit. Retain
+    // all equality directions and sign-constrain the remaining inequalities.
+    if (p.equalities < p.A.rows) {
+        for (int i = p.equalities; i < p.A.rows; ++i)
+            trial[i] = slack(i) > comp_target ? 0 : std::min(0.0, trial[i]);
+        if (trial != lambda && verify())
+            return true;
+    }
     // Equilibrate multiplier directions in the subspace visible to nonfixed variables.
     Vector row_factor(p.A.rows, 0);
     for (int i = 0; i < p.A.rows; ++i) {
+        if (i >= p.equalities && slack(i) > comp_target)
+            continue;
         double norm = 0;
         for (int k = p.A.offsets[i]; k < p.A.offsets[i + 1]; ++k) {
             int j = p.A.indices[k];
@@ -234,8 +263,7 @@ bool project_equality_multipliers(const Problem& p, const Vector& x, Vector& lam
     }
     if (columns.empty())
         return false;
-    Vector trial = lambda;
-    for (int sweep = 0; sweep < s.equality_dual_projection_sweeps; ++sweep) {
+    for (int sweep = 0; sweep < limit; ++sweep) {
         if (budget.passes + 2 > budget.pass_limit || !take_pass(budget))
             break;
         ++sweeps;
@@ -253,27 +281,33 @@ bool project_equality_multipliers(const Problem& p, const Vector& x, Vector& lam
                 error = gradient + margin;
             if (error == 0)
                 continue;
-            const double step = error / norm_squared[j];
+            const double step = (active_fit ? 1.5 : 1.0) * error / norm_squared[j];
             for (int k = at.offsets[j]; k < at.offsets[j + 1]; ++k) {
                 int i = at.indices[k];
                 trial[i] -= step * (at.values[k] * row_factor[i]) * row_factor[i];
+                if (i >= p.equalities && trial[i] > 0)
+                    trial[i] = 0;
             }
         }
         // Verify at powers of two, at the requested cap and before the last
         // available verification pass. Each check uses a fresh full A'lambda.
         int done = sweep + 1;
-        if ((done & (done - 1)) && done < s.equality_dual_projection_sweeps && budget.passes + 2 <= budget.pass_limit)
+        if ((done & (done - 1)) && done < limit && budget.passes + 2 <= budget.pass_limit)
             continue;
-        if (!take_pass(budget))
-            break;
-        auto residuals = residuals_from_products(p, x, trial, ax, qx, at.multiply(trial));
-        if (residuals.passes(s.abs_tol, s.rel_tol) && residuals.stationarity <= target && !budget.expired()) {
-            lambda.swap(trial);
-            checked = residuals;
+        if (verify())
             return true;
-        }
     }
     return false;
+}
+
+bool project_equality_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
+                                  Budget& budget, std::int64_t& sweeps, Residuals& checked) {
+    return project_multipliers(p, x, lambda, s, budget, sweeps, checked, false);
+}
+
+bool fit_active_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
+                            Budget& budget, std::int64_t& sweeps, Residuals& checked) {
+    return project_multipliers(p, x, lambda, s, budget, sweeps, checked, true);
 }
 
 bool try_equality_face_start(const Problem& p, const Settings& s, Budget& budget, std::int64_t& iterations,

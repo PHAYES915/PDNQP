@@ -3,6 +3,20 @@
 #include <cmath>
 
 namespace pdnqp {
+// The proximal metric weights center differences by 1/gamma and multiplier
+// differences by 1/sigma. Transform the residuals, never the state vectors.
+struct AndersonMetric {
+    int variables;
+    double root_shift;
+    const double* sigma;
+
+    PD_HD double scale(int i, double value) const {
+        if (!sigma)
+            return value;
+        return value * (i < variables ? root_shift : 1 / sqrt(sigma[i - variables]));
+    }
+};
+
 // Section 3.2.7. Type-II Anderson on u=(z,lambda). Columns contain successive
 // differences of F=G(u)-u and of G(u). The only host solve is memory-by-memory.
 template <class B> class Anderson {
@@ -26,14 +40,14 @@ template <class B> class Anderson {
         count = next = 0;
         have_last = false;
     }
-    void apply(const double* input, double* output, int first_inequality) {
+    void apply(const double* input, double* output, int first_inequality, AndersonMetric metric) {
         if (!capacity)
             return;
         auto f = residual, prev_f = last_f, prev_g = last_g;
         bool has_difference = have_last;
         auto df = delta_f[next], dg = delta_g[next];
         device.each(size, [=] PD_HD(int i) {
-            f[i] = output[i] - input[i];
+            f[i] = metric.scale(i, output[i] - input[i]);
             if (has_difference) {
                 df[i] = f[i] - prev_f[i];
                 dg[i] = output[i] - prev_g[i];
@@ -65,7 +79,7 @@ template <class B> class Anderson {
             rhs[i] = products[slot++].v[0];
         }
         double residual_sq = products[slot].v[0];
-        if (!(scale > 0) || !std::isfinite(scale))
+        if (!(scale > 0) || !std::isfinite(scale) || !std::isfinite(residual_sq))
             return;
         // Scale-relative Tikhonov regularization stabilizes dependent differences.
         for (int i = 0; i < count; ++i)
@@ -95,8 +109,12 @@ template <class B> class Anderson {
             double coefficient = rhs[j];
             device.each(size, [=] PD_HD(int i) { step[i] += coefficient * column[i]; });
         }
-        dot(step, step, 0);
-        if (!(read_scalar(device, dots).v[0] <= max_gain * max_gain * residual_sq)) {
+        // Use the same norm for the fit and the correction safeguard.
+        device.reduce(size, dots, [=] PD_HD(int i) {
+            return Sums<1>{{square(metric.scale(i, step[i]))}};
+        });
+        const double step_sq = read_scalar(device, dots).v[0];
+        if (!std::isfinite(step_sq) || !(step_sq <= max_gain * max_gain * residual_sq)) {
             clear();
             return;
         }

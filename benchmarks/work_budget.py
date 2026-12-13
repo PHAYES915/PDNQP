@@ -13,8 +13,13 @@ from models import digest, load_model, manifest
 from run_cutest import PROFILES, certificate, kkt
 
 
-def probe(solver, path, model, point, backend, tol, passes, seconds, config, overrides):
+def probe(solver, path, model, point, backend, tol, passes, seconds, config, overrides, *,
+          warm_context=False, trace=None):
     cmd = [str(solver), str(path), "--backend", backend]
+    if warm_context:
+        cmd.append("--warm-context")
+    if trace is not None:
+        cmd += ["--trace", str(trace)]
     if config:
         cmd += ["--config", str(config)]
     for value in (*overrides, f"abs_tol={tol}", f"rel_tol={tol}",

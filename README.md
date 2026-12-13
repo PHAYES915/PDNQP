@@ -47,7 +47,7 @@ The following opt-in settings address distinct causes of slow outer convergence.
 - `uniform_penalty_growth=1` gives every active row passing the existing progress test the full `penalty_growth` increase. With the default proportional rule and growth of 1.1, an eligible row below 90.9% of the normalizing residual can receive no increase. Both rules honor the feasibility guard and penalty cap.
 - `curvature_objective_scaling=1` includes the infinity norm of the column-scaled Hessian in the objective-scale denominator. This accounts for curvature when the starting gradient is small. The solver verifies stationary candidates in original coordinates, including inequality complementarity.
 - `equality_face_polish_steps=N` enables a CPU correction on equality-only problems. From the default zero start, a single nonzero equality right-hand side yields a candidate of minimum infinity norm for that row. During an otherwise primal-feasible solve, the solver can move box coordinates absent from every equality along objective-decreasing directions. It fits equality multipliers on interior coordinates and violated bound conditions using at most N LSQR steps per attempt. A successful candidate must pass the full original checks. Failed trials consume budget and the next outer step resumes from its previous state. The JSON field `equality_acceptance` identifies `face_start` and `face_polish`; `equality_face_attempts` counts the late attempts.
-- `equality_dual_projection_sweeps=N` enables a separate CPU multiplier fit on feasible equality-constrained points. It keeps the primal point fixed and cyclically projects the multipliers onto the signed gradient conditions for the variable bounds. This can satisfy inequalities that a least-squares fit tries to drive to equality. Each sweep and full verification uses the shared pass and time budgets. `dual_projection_sweeps` counts completed sweeps across attempts, and `equality_acceptance=dual_projection` identifies a successful fit.
+- `equality_dual_projection_sweeps=N` enables a CPU multiplier fit on feasible equality-constrained points. It keeps the primal point fixed and cyclically projects the multipliers onto the signed gradient conditions for the variable bounds. Periodic attempts use up to N sweeps. Once stationarity is within three times the target, up to four additional attempts can use at most `min(N,32)` sweeps each. The remaining gap must halve before the next extra attempt. All attempts share the pass and time budgets. `dual_projection_sweeps` counts completed sweeps across attempts, and `equality_acceptance=dual_projection` identifies a successful fit.
 
 For example, this CPU command uses the combined policy tested on high-accuracy NCVXQP5.
 
@@ -62,7 +62,7 @@ On equality-only problems, `--set original_equality_audit=1` checks the original
 The outer-solver comparisons use three opt-in settings.
 
 - `--set center_tolerance_floor=1` floors each proximal-center feasibility tolerance at its corresponding outer tolerance. This extends the tightening rule in Section 3.2.5.
-- `--set original_coordinate_stop=1` uses Section 4.1 residuals to select stopping candidates and verifies them on the full original model, including eliminated variables.
+- `--set original_coordinate_stop=1` uses Section 4.1 residuals to select stopping candidates and verifies them on the full original model, including eliminated variables and original inequality complementarity regardless of objective scaling.
 - `--set certified_proximal_shift=1` uses a Gershgorin lower bound in the shift calculation in Section 3.1.2. Loose bounds can produce a larger shift and increase solve time.
 
 Two more opt-in settings target slow outer convergence.
@@ -75,6 +75,24 @@ Two more opt-in settings target slow outer convergence.
 `--set adaptive_penalties=1` enables two tests in the outer solver. At startup, if one row accounts for at least half the squared scaled violation and the violation is large enough to dilute the initial penalty, the solver uses the mean squared violation to set a stronger shared penalty. During the solve, it can raise the penalty on a persistently infeasible active row that equation (17) leaves underweighted. Both the row and the global primal residual must stall in original units for 16 completed outer updates. A 25% improvement resets the corresponding window. Extra growth is allowed only when the projected stationarity error is at most ten times the feasibility error, each expressed as a multiple of its own stopping target. The growth factor and cap come from `penalty_growth` and `penalty_cap`.
 
 `penalty_start_concentration`, `penalty_stall_window`, `penalty_stall_fraction` and `penalty_balance_limit` configure these tests. Set `penalty_start_concentration=0` to disable the startup correction while retaining row recovery. The JSON fields `adaptive_penalty_start_used`, `adaptive_penalty_updates` and `adaptive_row_increases` report the startup decision, the number of outer updates with extra growth, and the total number of extra row increases. The default `adaptive_penalties=0` reproduces the existing policy. [Paired experiment](benchmarks/adaptive_penalties.py) · [Results](benchmarks/adaptive_penalties.md)
+
+`--set penalty_shift_ratio=1` uses the scaled proximal shift as a floor for the shared initial row penalty, subject to the startup penalty bounds. The setting accepts finite nonnegative ratios and defaults to `0` (disabled).
+
+Two additional options target excessive outer updates. Both default to zero.
+
+- `--set row_penalty_shift_ratio=1` floors each initial penalty at the proximal shift divided by the larger of one and the squared norm of that outer-scaled row on movable columns. The ratio multiplies this floor. Empty and fixed-only rows keep the shared start. The solver takes the larger of the shared and row floors, subject to the startup cap. Leave `penalty_shift_ratio=0` when comparing the row rule on its own.
+- `--set penalty_metric_anderson=1` weights squared center differences by `1/gamma` and squared multiplier differences by `1/sigma_i` in both the Anderson fit and its gain check. The corrections use ordinary state coordinates. History still resets on a penalty change.
+
+The [experimental equality configuration](benchmarks/configs/row-shift-equalities.cfg) adds these options to uniform growth, curvature scaling and equality face polishing. In a selected 24-pair CPU comparison it retained the earlier configuration's 14 verified solves and recovered both BLOCKQP1 profiles. The full combination missed standard QPNBLEND and took more work on standard SOSQP1. [Paired results, limitations and reproduction](benchmarks/row_shift.md)
+
+The [Pitt CRC pilot](benchmarks/row_shift_gpu.md) measured 39.3% fewer completed outer updates and 43.2% less solver time across seven common A100 successes after checking original complementarity. A follow-up CPU test recovered high-accuracy SOSQP2 with the additional multiplier projection option. These settings remain experimental.
+
+The [December 13 CPU study](benchmarks/joint.md) adds a [settings overlay](benchmarks/configs/joint-updates.cfg) for stalled rows and multiplier fitting. With `stalled_row_growth=2`, a stalled row can reach twice its penalty at the start of the observation window. Ordinary increases during the window count toward that target. This policy handles slack inequalities with persistent multipliers and is separate from `adaptive_penalties`. Set `multiplier_fit_sweeps=32` for a bounded original-coordinate fit at feasible points. Both options default to zero. For diagnostics use `--trace samples.csv --set outer_trace_interval=16`. The [CRC plan](benchmarks/crc/joint_plan.md) separates sampled runs from untraced timing.
+
+```sh
+pdnqp-solve benchmark-data/SOSQP2.qp --backend cpu --config benchmarks/configs/row-shift-equalities.cfg
+pdnqp-solve benchmark-data/SOSQP2.qp --backend cpu --config benchmarks/configs/row-shift-equalities.cfg --set abs_tol=1e-6 --set rel_tol=1e-6 --set equality_dual_polish_steps=30 --set equality_dual_projection_sweeps=32 --set kkt_pass_limit=450000
+```
 
 The settings in Appendix A, Table 3 are the defaults in `pdnqp::Settings`. The CLI can export a complete editable configuration and override individual values for a run.
 
@@ -136,7 +154,7 @@ The runner independently recomputes (14)–(16) on the unscaled matrices and inc
 
 ## Validation on this machine
 
-The CPU regression tests passed on an AMD Ryzen 7 5700X3D. Both the solver and tests compiled and linked with nvcc 12.8 for A100 (`sm_80`) and H100 (`sm_90`). This machine has a Radeon RX 7800 XT. CUDA numerical results and GPU throughput remain unverified. The following local CPU measurements are from the original solver release.
+The CPU regression tests passed on an AMD Ryzen 7 5700X3D. The [CRC pilot](benchmarks/row_shift_gpu.md) passed the CPU, CUDA and sparse product tests on A100 and L40S. The subsequent original-complementarity and projection schedule changes have CPU validation only. The following local CPU measurements are from the original solver release.
 
 | CPU run | Limit per attempt | Accepted at 1e-4 | Accepted at 1e-6 |
 | --- | ---: | ---: | ---: |

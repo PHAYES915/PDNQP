@@ -1,0 +1,12 @@
+problem,profile,pass_cap,seconds_cap,ref_arm,ref_strict,ref_seconds,ref_completed_outer_updates,ref_kkt_passes,ref_checked_objective,new_arm,new_strict,new_seconds,new_completed_outer_updates,new_kkt_passes,new_checked_objective,speedup
+HS44,standard,60000,6,baseline,True,0.23426717600000002,44.0,10580.0,-15.000374192684326,row-shift-metric,True,0.22355966700000002,44.0,10580.0,-15.000274231824513,1.0478955311737872
+BLOCKQP1,standard,120000,10,both-face,False,,,,,both-face-row-shift-metric,True,0.1273680285,20.0,1435.0,4.999831551244372,
+STNQP1,standard,120000,12,both-face,True,2.5541716445000002,112.0,41904.0,-311703.9220715384,both-face-row-shift-metric,True,0.6533200690000001,46.0,10031.0,-311684.4660222358,3.9095257679892272
+NCVXQP4,standard,120000,12,both-face,True,1.2967853535,125.0,33419.0,-9388555934.46952,both-face-row-shift-metric,True,0.6708023505,65.0,18129.0,-9385787137.45892,1.9331854644418094
+SOSQP2,standard,120000,15,both-face,True,2.9624220665000003,578.0,77098.0,-1248.6955154290247,both-face-row-shift-metric,True,2.4051153625,383.0,66009.0,-1248.6948963003733,1.231717244290813
+A5NSDSIL,standard,120000,18,projection,True,17.467392835,162.0,65989.0,4.055046503323491,projection-row-shift-metric,True,10.5061545055,97.0,39208.0,1.5735796784154403,1.6625867081866892
+QPNBLEND,standard,60000,10,baseline,False,,,,,row-shift-metric,False,,,,,
+STNQP1,high,120000,15,both-face,True,3.548304587,124.0,59117.0,-311704.5012513061,both-face-row-shift-metric,True,1.1310679395,58.0,18165.0,-311704.8600634532,3.137127720699575
+NCVXQP5,high,120000,15,both-face,True,2.446204507,162.0,69874.0,-6630981830.583237,both-face-row-shift-metric,True,1.7399489510000001,100.0,49939.0,-6629578711.952528,1.4059059063739163
+BLOCKQP1,high,120000,12,both-face,False,,,,,both-face-row-shift-metric,False,,,,,
+SOSQP2,high,120000,15,both-face,False,,,,,both-face-row-shift-metric,False,,,,,

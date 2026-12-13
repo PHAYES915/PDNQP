@@ -1,0 +1,5 @@
+problem,profile,paper_status,paper_seconds,pass_cap,joint,joint_passes,joint_updates,joint_seconds,joint_objective,joint_fit_accepts,joint_boosts,joint_consistent
+QPNBLEND,standard,KKT,0.37,350000,KKT,48976.0,184.0,0.18729465,-0.0041074202765296955,0,12.0,True
+SOSQP2,standard,KKT,5.2,120000,KKT,64641.0,367.0,8.97124715,-1248.694076918791,2,0.0,True
+LINCONT,standard,PI,0.14,10000,PI,43.0,8.0,0.11408499999999999,,0,0.0,True
+STATIC3,standard,DI,0.035,10000,DI,2.0,1.0,0.0011237,,0,0.0,True

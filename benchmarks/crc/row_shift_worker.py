@@ -1,0 +1,69 @@
+"""Build, test, and benchmark PDNQP in one Slurm GPU step."""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from time import monotonic
+
+
+def main():
+    panel = sys.argv[1] if len(sys.argv) == 2 else "paired"
+    if panel not in ("paired", "followup", "kernels", "joint-smoke", "joint-trace",
+                     "joint-time", "joint-standard", "joint-high") or len(sys.argv) > 2:
+        raise ValueError("Unknown GPU panel")
+    # The CRC task launcher can block SIGCHLD. CMake's compiler probes rely on it.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
+    job = os.environ["SLURM_JOB_ID"]
+    affinity = sorted(os.sched_getaffinity(0))
+    if len(affinity) != 4 or os.environ["SLURM_CPUS_PER_TASK"] != "4":
+        raise RuntimeError(f"unexpected CPU affinity {affinity}")
+    root = Path.cwd()
+    scratch = Path(os.environ.get("SLURM_SCRATCH", f"/scratch/slurm-{job}"))
+    temp = Path(tempfile.mkdtemp(prefix="pdnqp-pilot-", dir=scratch))
+    os.environ["TMPDIR"] = str(temp)
+    build = temp / "build"
+    out = root / f"pilot-{job}-{os.environ['SLURM_STEP_ID']}"
+    if out.exists():
+        raise FileExistsError(out)
+    start = monotonic()
+    print(job, os.environ["SLURM_STEP_ID"], affinity, scratch, shutil.disk_usage(scratch), out, flush=True)
+
+    def run(*args, timeout=120, **kwargs):
+        print(f"{monotonic()-start:.1f}s", *args, flush=True)
+        subprocess.run(args, check=True, timeout=timeout, **kwargs)
+
+    run("sha256sum", "--quiet", "-c", "SHA256SUMS")
+    run("nvidia-smi", "--query-gpu=name,uuid,memory.total,driver_version", "--format=csv")
+    arch = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+        text=True, timeout=15).strip().replace(".", "")
+    if arch not in ("80", "89"):
+        raise RuntimeError(f"Unexpected CUDA target for A100 or L40S: {arch}")
+    run("nvcc", "--version")
+    run("cmake", "--version")
+    run("cmake", "-S", root, "-B", build, "-DCMAKE_BUILD_TYPE=Release", "-DPDNQP_CUDA=ON",
+        "-DBUILD_TESTING=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + arch,
+        "-DCMAKE_CUDA_HOST_COMPILER=" + shutil.which("c++"), timeout=60)
+    run("cmake", "--build", build, "--parallel", "4", timeout=150)
+    solver = build / "pdnqp-solve"
+    print("solver", hashlib.sha256(solver.read_bytes()).hexdigest(), flush=True)
+    run("ctest", "--test-dir", build, "--output-on-failure", "--timeout", "60", timeout=190)
+    runner = root / "benchmarks/crc" / ("row_shift_gpu.py" if panel == "paired" else "row_shift_followup.py")
+    if panel.startswith("joint-"):
+        runner = root / "benchmarks/crc/joint.py"
+    run(sys.executable, "-u", runner, "run", "benchmark-data", out, "--solver", solver,
+        "--backend", "cuda", "--panel", panel, timeout=720)
+    with (out / "summary.csv").open("x") as summary:
+        run(sys.executable, runner, "verify", "benchmark-data", out, "--panel", panel, stdout=summary)
+    if panel.startswith("joint-"):
+        run(sys.executable, root / "benchmarks/crc/joint_report.py", out, out / "analysis")
+    print((out / "summary.csv").read_text(), flush=True)
+    print(f"VERIFIED {out.name} {monotonic()-start:.1f}s", flush=True)
+
+
+if __name__ == "__main__":
+    main()

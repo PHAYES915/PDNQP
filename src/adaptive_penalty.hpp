@@ -2,6 +2,22 @@
 #include "execution.hpp"
 
 namespace pdnqp {
+// The rank-one quadratic from row i has curvature sigma_i * ||A_i||^2
+// along that row. Only columns that can move contribute to this curvature.
+// Keep the shared start on zero rows and never amplify sub-unit rows.
+PD_HD inline double initial_row_penalty(Csr a, int row, const double* lower, const double* upper,
+                                        double shared, double shift_floor, double cap) {
+    double norm_squared = 0;
+    for (int k = a.offsets[row]; k < a.offsets[row + 1]; ++k) {
+        int j = a.indices[k];
+        if (lower[j] != upper[j])
+            norm_squared += square(a.values[k]);
+    }
+    if (!(norm_squared > 0) || !finite(norm_squared))
+        return shared;
+    return maximum(shared, minimum(cap, shift_floor / maximum(1, norm_squared)));
+}
+
 // Applied to normalized original-coordinate feasibility, both globally and
 // per constraint. Only completed outer updates advance these observations.
 struct PenaltyStall {
@@ -19,6 +35,38 @@ struct PenaltyStall {
             ++age;
         }
         return age >= window;
+    }
+};
+
+// Track the original row violation even when (17) gives the row a small
+// increase. A positive slack with a persistent negative multiplier is also
+// a row error. A change of sign starts a fresh observation window.
+struct RowProgress {
+    PenaltyStall stall;
+    bool slack = false;
+    double start_penalty = 0;
+
+    PD_HD double floor(double penalty, double factor, double distance, double image, double rhs,
+                       double multiplier, bool equality, double primal_target, double comp_target,
+                       double dual_ratio, double balance, int window, double fraction) {
+        bool excess = !equality && distance > 0;
+        if (slack != excess)
+            stall = {};
+        slack = excess;
+        double ratio = absolute(distance) / primal_target;
+        if (excess) {
+            double scale = maximum(1, maximum(absolute(image), absolute(rhs)));
+            ratio = minimum(-multiplier, distance / scale) / comp_target;
+        }
+        const bool due = stall.observe(ratio, window, fraction);
+        if (stall.age == 0)
+            start_penalty = penalty;
+        if (!due || !(dual_ratio <= balance * ratio))
+            return penalty;
+        // Credit every ordinary increase since this window started. Do not
+        // compound a full extra factor on top of growth already received.
+        stall = {};
+        return maximum(penalty, start_penalty * factor);
     }
 };
 

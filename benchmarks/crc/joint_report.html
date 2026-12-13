@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PDNQP · Outer convergence</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f5;color:#132e38;font:15px/1.5 "Segoe UI",sans-serif}main{max-width:1220px;margin:auto;padding:30px 4%}header,nav,.controls{display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between}header{border-bottom:1px solid #b8ccc9;padding-bottom:20px}h1,h2,p{margin:0}h1{font-size:clamp(24px,3vw,36px);letter-spacing:-1px;line-height:1.3}h2{font-size:16px}small,.muted{color:#496471}small{font-weight:650;text-transform:uppercase;letter-spacing:1.4px}nav{margin:22px 0 12px}select,button{font:inherit;font-weight:600;padding:8px 12px;background:white;color:inherit;border:1px solid #acbeba;border-radius:6px}button{cursor:pointer}button[aria-pressed=true]{background:#163844;color:white}.cards,#plots{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(430px,100%),1fr));gap:14px}.cards{margin-top:20px;grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}.panel,.cards div,article{background:white;border:1px solid #d5e0dd;border-radius:10px;padding:16px}.cards b{font-size:26px;display:block;letter-spacing:-.8px}.cards div{border-top:4px solid var(--accent)}.panel{overflow:auto;margin:12px 0 16px}table{border-collapse:collapse;white-space:nowrap;width:100%;font-size:14px}td,th{text-align:right;padding:9px 11px;font-variant-numeric:tabular-nums}td:first-child,th:first-child{text-align:left}th{font-size:12px;color:#4d666f}tr+tr,tbody tr{border-top:1px solid #e2e9e7}td:first-child{font-weight:650}.chip{display:inline-block;width:13px;height:4px;vertical-align:middle;border-radius:3px;margin-right:8px}.ok{color:#006451}.fail{color:#a34022}.controls{justify-content:flex-start;gap:6px}article svg{width:100%;display:block;overflow:visible}svg text{fill:#496471;font:12px "Segoe UI",sans-serif}article p{font-size:13px;color:#48636a}.note{font-size:14px;line-height:1.6;color:#496471;margin-top:16px;max-width:1040px}#caption{font-weight:600;font-size:14px}.badge{color:#205748;background:#dfede8;border-radius:20px;padding:7px 14px;font-weight:600}label{cursor:pointer;margin-right:10px}input{vertical-align:middle}#filter{margin-bottom:12px}</style>
+<main><header><div><small>PDNQP &nbsp; / &nbsp; CUTEst</small><h1>Outer convergence</h1></div><span id="device" class="badge"></span></header>
+<section id="scores" class="cards"></section><p id="caption" class="note"></p>
+<nav><div class="controls"><label for="case">Problem &amp; accuracy</label><select id="case"></select></div><div id="axes" class="controls"><button id="work">KKT passes</button><button id="updates">Outer updates</button></div></nav>
+<div class="panel"><table><thead><tr><th>Configuration</th><th>Verified</th><th>Updates</th><th>Passes</th><th>Boosts</th><th>Fit attempts</th><th>Primal ×</th><th>Dual ×</th><th>Comp. ×</th><th>Objective</th></tr></thead><tbody id="outcomes"></tbody></table></div>
+<div id="filter" class="controls"></div><section id="plots"></section>
+<p class="note" id="description"></p><p class="note">The table shows the independently checked terminal point. A ratio of 1 is the tolerance boundary. A lower objective is preferable for this minimization problem. Verified stationary points can differ in objective. A cutoff counts as a failure even when a saved vector meets a residual test.</p>
+</main><script>
+const data=/*PAYLOAD*/null;
+const $=id=>document.getElementById(id);
+const arms={reference:['Reference','#425a78'],fit:['Multiplier fit','#8545a0'],growth:['Row growth','#c05a11'],joint:['Combined','#007764'],clear:['Slack repair','#a03b59'],growth_clear:['Growth + repair','#3264c9'],legacy:['Prior projection','#976300']};
+const rows=data.records,keys=Object.keys(arms).filter(k=>data.summary[k]),n=data.summary.pairs;
+const key=r=>r.problem+' · '+(r.profile=='standard'?'10⁻⁴':'10⁻⁶');
+const cases=[...new Set(rows.map(key))];
+const num=v=>v==null?'—':v.toLocaleString('en-US',{maximumSignificantDigits:6});
+$('device').textContent=data.meta.backend.toUpperCase()+'  /  '+data.meta.panel;
+$('scores').innerHTML=keys.map(k=>'<div style="--accent:'+arms[k][1]+'">'+arms[k][0]+'<b>'+data.summary[k].verified+' / '+data.summary[k].total+'</b>verified pairs</div>').join('');
+$('caption').textContent=(data.summary.reference?data.summary.common+' pairs verified by both reference and combined settings. ':'')+'Counts use each panel’s own work and time limits.';
+cases.forEach(k=>$('case').add(new Option(k,k)));
+const traced=rows.some(r=>r.samples.length);
+$('description').textContent=traced?'Each plot uses a logarithmic vertical axis. Samples are taken after the multiplier update and before fitting, penalty changes and Anderson acceleration. Curves stop at the last sample. Values below 10⁻¹² are drawn at that floor. Hide a configuration to reveal overlapping curves.':'These trials ran without trace sampling. See the comparison CSV for per-case times and the trace panel for convergence plots.';
+let xkey='passes',visible=new Set(keys);
+if(!traced)$('axes').style.display='none';
+if(traced)keys.forEach(k=>{
+ const l=document.createElement('label'),c=document.createElement('input');c.type='checkbox';c.checked=true;c.style.accentColor=arms[k][1];
+ c.onchange=()=>{if(c.checked)visible.add(k);else visible.delete(k);render()};
+ l.append(c,arms[k][0]);$('filter').append(l);
+});
+function plot(rs,col,title,detail,ratio=false){
+ let series=rs.filter(r=>visible.has(r.arm)&&r.samples.length);
+ const values=series.flatMap(r=>r.samples.map(s=>s[col])).filter(v=>v!=null&&v>0);
+ const min=Math.max(-12,Math.min(0,Math.floor(Math.log10(Math.min(...values,1)))));
+ const max=Math.max(1,Math.ceil(Math.log10(Math.max(...values,1))));
+ const xmax=Math.max(1,...rs.map(r=>xkey=='passes'?r.kkt_passes:r.completed_outer_updates));
+ const X=v=>55+408*v/xmax,Y=v=>16+150*(max-Math.log10(Math.max(10**min,v)))/(max-min);
+ let svg='<svg viewBox="0 0 490 207" role="img" aria-label="'+title+'">';
+ const tick=Math.max(1,Math.ceil((max-min)/5));
+ for(let i=max;i>=min;i-=tick){let y=Y(10**i);svg+='<path d="M55 '+y+'H463" stroke="#dce5e5"/><text x="47" y="'+(y+4)+'" text-anchor="end">1e'+i+'</text>'}
+ if(ratio)svg+='<path d="M55 '+Y(1)+'H463" stroke="#98512d" stroke-dasharray="5 4"/>';
+ for(let i=0;i<=4;i++){let x=55+102*i;svg+='<text x="'+x+'" y="187" text-anchor="middle">'+num(Math.round(i*xmax/4))+'</text>'}
+ for(const r of series){
+ const ink=arms[r.arm][1],points=r.samples.filter(s=>s[col]!=null);
+ svg+='<polyline fill="none" stroke="'+ink+'" stroke-width="2" stroke-linejoin="round" points="'+points.map(s=>X(s[xkey])+','+Y(s[col])).join(' ')+'"/>';
+ for(const s of points)svg+='<circle r="2.6" fill="'+ink+'" cx="'+X(s[xkey])+'" cy="'+Y(s[col])+'"><title>'+arms[r.arm][0]+' · update '+s.update+' · '+num(s.passes)+' passes · '+num(s[col])+'</title></circle>';
+ }
+ return '<article><h2>'+title+'</h2>'+svg+'</svg><p>'+detail+'</p></article>';
+}
+function render(){
+ const rs=rows.filter(r=>key(r)==$('case').value).sort((a,b)=>keys.indexOf(a.arm)-keys.indexOf(b.arm));
+ $('outcomes').innerHTML=rs.map(r=>'<tr><td><span class="chip" style="background:'+arms[r.arm][1]+'"></span>'+arms[r.arm][0]+(rs.filter(q=>q.arm==r.arm).length>1?' #'+r.repeat:'')+'</td><td class="'+(r.strict?'ok':'fail')+'">'+(r.strict?r.verified:r.status.replaceAll('_',' '))+'</td>'+['completed_outer_updates','kkt_passes','boosted_rows','multiplier_fit_attempts','primal_ratio','dual_ratio','comp_ratio','external_objective'].map(k=>'<td>'+num(r[k])+'</td>').join('')+'</tr>').join('');
+ $('work').setAttribute('aria-pressed',xkey=='passes');$('updates').setAttribute('aria-pressed',xkey=='update');
+ if(!traced)return;
+ $('plots').innerHTML=plot(rs,'multiplier_step_inf','Multiplier movement','Largest absolute multiplier change in the AL step, in original units.')+
+ plot(rs,'sigma_max','Largest row penalty','Maximum scaled penalty used in the current subproblem.')+
+ plot(rs,'primal_ratio','Feasibility / target','The dashed line marks the original primal tolerance.',true)+
+ plot(rs,'dual_ratio','Stationarity / target','The dashed line marks the projected stationarity tolerance.',true)+
+ plot(rs,'complementarity_ratio','Complementarity / target','Original inequality slack and multiplier test.',true)+
+ plot(rs,'sigma_mean','Average row penalty','Arithmetic mean over all constraints, in solver units.');
+}
+$('work').onclick=()=>{xkey='passes';render()};$('updates').onclick=()=>{xkey='update';render()};$('case').onchange=render;render();
+</script></html>

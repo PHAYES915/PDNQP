@@ -30,8 +30,11 @@ const std::map<std::string, double Settings::*> real_options{
     {"step_safety", &Settings::step_safety},
     {"weight_smoothing", &Settings::weight_smoothing},
     {"penalty_growth", &Settings::penalty_growth},
+    {"stalled_row_growth", &Settings::stalled_row_growth},
     {"penalty_stall_fraction", &Settings::penalty_stall_fraction},
     {"penalty_start_concentration", &Settings::penalty_start_concentration},
+    {"penalty_shift_ratio", &Settings::penalty_shift_ratio},
+    {"row_penalty_shift_ratio", &Settings::row_penalty_shift_ratio},
     {"penalty_balance_limit", &Settings::penalty_balance_limit},
     {"penalty_cap", &Settings::penalty_cap},
     {"inner_floor_ratio", &Settings::inner_floor_ratio},
@@ -51,12 +54,15 @@ const std::map<std::string, int Settings::*> int_options{
     {"inner_limit", &Settings::inner_limit},
     {"inner_tolerance_update_interval", &Settings::inner_tolerance_update_interval},
     {"adaptive_penalties", &Settings::adaptive_penalties},
+    {"multiplier_fit_sweeps", &Settings::multiplier_fit_sweeps},
+    {"outer_trace_interval", &Settings::outer_trace_interval},
     {"uniform_penalty_growth", &Settings::uniform_penalty_growth},
     {"curvature_objective_scaling", &Settings::curvature_objective_scaling},
     {"equality_face_polish_steps", &Settings::equality_face_polish_steps},
     {"equality_dual_projection_sweeps", &Settings::equality_dual_projection_sweeps},
     {"penalty_stall_window", &Settings::penalty_stall_window},
     {"anderson_memory", &Settings::anderson_memory},
+    {"penalty_metric_anderson", &Settings::penalty_metric_anderson},
     {"ruiz_sweeps", &Settings::ruiz_sweeps},
     {"rejection_limit", &Settings::rejection_limit},
     {"check_interval", &Settings::check_interval},
@@ -85,6 +91,7 @@ const char* acceptance_name(pdnqp::EqualityAcceptance acceptance) {
     case A::face_start: return "face_start";
     case A::face_polish: return "face_polish";
     case A::dual_projection: return "dual_projection";
+    case A::multiplier_fit: return "multiplier_fit";
     default: return "none";
     }
 }
@@ -142,7 +149,7 @@ int main(int argc, char** argv) {
         }
         if (argc < 2 || std::string(argv[1]) == "--help") {
             std::cout << "pdnqp-solve MODEL [--backend cpu|cuda] [--config FILE] [--set name=value] "
-                         "[--solution FILE] [--warm-context]\n"
+                         "[--solution FILE] [--trace FILE] [--warm-context]\n"
                          "pdnqp-solve --defaults\n";
             return argc < 2 ? 2 : 0;
         }
@@ -151,7 +158,7 @@ int main(int argc, char** argv) {
 #else
         auto backend = pdnqp::Backend::cpu;
 #endif
-        std::string solution;
+        std::string solution, trace;
         bool warm_context = false;
         for (int i = 2; i < argc; ++i) {
             std::string option = argv[i];
@@ -168,6 +175,8 @@ int main(int argc, char** argv) {
                 set(settings, value);
             else if (option == "--solution")
                 solution = value;
+            else if (option == "--trace")
+                trace = value;
             else if (option == "--backend" && value == "cpu")
                 backend = pdnqp::Backend::cpu;
             else if (option == "--backend" && value == "cuda")
@@ -175,6 +184,10 @@ int main(int argc, char** argv) {
             else
                 throw std::runtime_error("invalid option: " + option + " " + value);
         }
+        if (!trace.empty() && !settings.outer_trace_interval)
+            settings.outer_trace_interval = 32;
+        if (!trace.empty() && trace == solution)
+            throw std::runtime_error("trace and solution need separate files");
         auto p = pdnqp::read_problem(argv[1]);
         if (warm_context) {
             if (backend != pdnqp::Backend::cuda)
@@ -188,6 +201,19 @@ int main(int argc, char** argv) {
 #endif
         }
         auto r = pdnqp::solve(p, settings, backend);
+        if (!trace.empty()) {
+            std::ofstream file(trace);
+            file.exceptions(std::ios::failbit | std::ios::badbit);
+            file << std::setprecision(17)
+                 << "update,passes,seconds,primal_ratio,dual_ratio,complementarity_ratio,multiplier_inf,"
+                    "multiplier_step_inf,sigma_mean,sigma_max,sigma_min,penalty_updates,boosted_rows,fit_attempts,fit_sweeps\n";
+            for (const auto& t : r.outer_trace)
+                file << t.update << ',' << t.passes << ',' << t.seconds << ',' << t.primal_ratio << ','
+                     << t.dual_ratio << ',' << t.complementarity_ratio << ',' << t.multiplier_inf << ','
+                     << t.multiplier_step_inf << ',' << t.sigma_mean << ',' << t.sigma_max << ',' << t.sigma_min
+                     << ',' << t.penalty_updates << ',' << t.boosted_rows << ',' << t.fit_attempts << ','
+                     << t.fit_sweeps << '\n';
+        }
         if (!solution.empty()) {
             std::ofstream file(solution);
             file.exceptions(std::ios::failbit | std::ios::badbit);
@@ -209,6 +235,10 @@ int main(int argc, char** argv) {
                   << ",\"adaptive_penalty_start_used\":" << (r.adaptive_penalty_start_used ? "true" : "false")
                   << ",\"adaptive_penalty_updates\":" << r.adaptive_penalty_updates
                   << ",\"adaptive_row_increases\":" << r.adaptive_row_increases
+                  << ",\"penalty_updates\":" << r.penalty_updates
+                  << ",\"boosted_rows\":" << r.boosted_rows
+                  << ",\"multiplier_fit_attempts\":" << r.multiplier_fit_attempts
+                  << ",\"multiplier_fit_sweeps\":" << r.multiplier_fit_sweeps
                   << ",\"equality_audits\":" << r.equality_audits
                   << ",\"dual_polish_iterations\":" << r.dual_polish_iterations
                   << ",\"equality_face_attempts\":" << r.equality_face_attempts

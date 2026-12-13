@@ -77,7 +77,7 @@ struct OuterAndOriginalResiduals {
     PD_HD Maxima<12> operator()(int i) const {
         auto scaled = point(i);
         auto original = coordinates.residuals(point, i);
-        // Curvature scaling can make a large physical multiplier tiny in solver units.
+        // Scaling can hide either original slack or multiplier magnitude.
         if (coordinates.cost_scale_for_complementarity > 0 && i >= point.equalities && i < point.rows) {
             double ax = coordinates.row_image(point.ax[i], i);
             double slack = (ax - coordinates.b[i]) / maximum(1, maximum(absolute(ax), absolute(coordinates.b[i])));

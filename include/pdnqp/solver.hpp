@@ -71,16 +71,22 @@ struct Settings {
     int penalty_stall_window = 16; // Updates to observe before a row can receive an extra increase.
     double penalty_stall_fraction = 0.75; // Remaining fraction of the reference violation that counts as progress.
     double penalty_start_concentration = 0.5; // Minimum share of squared violation from one row. Zero disables.
+    double penalty_shift_ratio = 0; // Initial penalty floor relative to the scaled proximal shift.
     double penalty_balance_limit = 10; // Largest stationarity/feasibility error ratio permitting extra growth.
     int uniform_penalty_growth = 0; // Give each row passing (17)'s progress test the full configured increase.
     int curvature_objective_scaling = 0; // Include the column-scaled Hessian infinity norm in objective scaling.
     int equality_face_polish_steps = 0; // Max LSQR steps per original-coordinate equality candidate. Zero disables.
     int equality_dual_projection_sweeps = 0; // Max cyclic projections on multiplier conditions per feasible-point audit.
+    double row_penalty_shift_ratio = 0; // Per-row shift floor divided by max(1, squared scaled free-row norm).
+    int penalty_metric_anderson = 0; // Fit and bound Anderson corrections in the proximal and dual metrics.
+    double stalled_row_growth = 0; // Zero disables. Otherwise a factor > 1 at a stalled row, once per window.
+    int multiplier_fit_sweeps = 0; // Bounded original-coordinate multiplier fitting, including inequalities.
+    int outer_trace_interval = 0; // Sample completed multiplier updates. Zero avoids the diagnostic reductions.
     void validate() const;
 };
 
 enum class Backend { cpu, cuda };
-enum class EqualityAcceptance { none, original_point, polished_multipliers, face_start, face_polish, dual_projection };
+enum class EqualityAcceptance { none, original_point, polished_multipliers, face_start, face_polish, dual_projection, multiplier_fit };
 enum class Status {
     stationary,
     primal_infeasible,
@@ -101,6 +107,11 @@ struct Residuals {
     double primal = 0, stationarity = 0, primal_scale = 1, dual_scale = 1;
     bool passes(double absolute, double relative) const;
 };
+struct OuterSample {
+    std::int64_t update, passes, penalty_updates, boosted_rows, fit_attempts, fit_sweeps;
+    double seconds, primal_ratio, dual_ratio, complementarity_ratio;
+    double multiplier_inf, multiplier_step_inf, sigma_mean, sigma_max, sigma_min;
+};
 struct Result {
     Status status = Status::outer_limit;
     Vector x, lambda, certificate; // All returned in the original coordinates.
@@ -116,6 +127,8 @@ struct Result {
     std::int64_t adaptive_penalty_updates = 0, adaptive_row_increases = 0;
     std::int64_t completed_outer_updates = 0, inner_continuations = 0, equality_face_attempts = 0;
     std::int64_t dual_projection_sweeps = 0;
+    std::int64_t penalty_updates = 0, boosted_rows = 0, multiplier_fit_attempts = 0, multiplier_fit_sweeps = 0;
+    std::vector<OuterSample> outer_trace;
 };
 
 Problem read_problem(const std::string& path);

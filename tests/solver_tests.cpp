@@ -1,5 +1,6 @@
 #include "pdnqp/solver.hpp"
 #include "adaptive_penalty.hpp"
+#include "anderson.hpp"
 #include "equality_polish.hpp"
 #include "equality_face.hpp"
 #include "inner_solver.hpp"
@@ -185,6 +186,19 @@ void test_certified_proximal_shift() {
 }
 
 void test_equality_face_repair() {
+    ProjectionProgress progress;
+    Settings thresholds;
+    thresholds.abs_tol = 1;
+    thresholds.rel_tol = 0;
+    auto due = [&](double ratio) { return progress.due({0, ratio, 1, 1}, thresholds); };
+    check(!due(3.1) && due(3) && !due(3) && !due(2.01) && due(2) && !due(1.6) &&
+              due(1.5) && due(1.25) && !due(1.125),
+          "short projections require progress and stop after four attempts");
+    ProjectionProgress jump;
+    check(!jump.due({0, 1, 1, 1}, thresholds) && jump.due({0, 1.5, 1, 1}, thresholds) &&
+              !jump.due({0, 1.3, 1, 1}, thresholds),
+          "a single improvement across multiple thresholds triggers one projection");
+
     // Only the positive signed gradient matters at the upper bound. A
     // multiplier correction can satisfy the free and one-sided conditions.
     auto signed_rows = make(2, {}, {-2, -2}, 1, {{0, 0, 1}, {0, 1, 1}}, {1}, 1,
@@ -272,6 +286,22 @@ void test_stationary_start(Backend backend) {
 }
 
 void test_slack_multiplier_repair(Backend backend) {
+    // Ruiz scales the slack from 4e-4 to 4e-5, below the 2e-4 threshold.
+    // A nonzero multiplier still violates complementarity in original units.
+    auto scaled = make(1, {}, {0}, 1, {{0, 0, 100}}, {-4e-4}, 0, {0}, {0});
+    Settings guarded;
+    guarded.outer_limit = 1;
+    guarded.original_coordinate_stop = 1;
+    const Start hidden{{0}, {-1}};
+    auto blocked = solve(scaled, guarded, backend, hidden);
+    check(blocked.status == Status::outer_limit && blocked.lambda[0] < -0.5,
+          "original stopping must check unscaled slack after an outer update");
+    guarded.repair_slack_multipliers = 1;
+    auto cleared = solve(scaled, guarded, backend, hidden);
+    check(cleared.status == Status::stationary && cleared.slack_multipliers_repaired &&
+              cleared.lambda[0] == 0 && cleared.slack_multiplier_repair_attempts == 1,
+          "slack multiplier repair also detects slack hidden by Ruiz scaling");
+
     // The removed fixed variable provides all of the slack in this row.
     auto p = make(2, {{1, 1, 1}}, {0, 0}, 1, {{0, 0, 1}}, {0}, 0, {1, -1}, {1, 1});
     const Start warm{{1, 0}, {-100}};
@@ -354,6 +384,161 @@ void test_tolerance_cadence(Backend backend) {
     const auto floored = solve(p, s, backend, warm);
     check(floored.status == Status::outer_limit && floored.inner_tolerance_updates == 2,
           "tightening ends when both scheduled tolerances reach their floors");
+}
+
+void test_row_shift(Backend backend) {
+    // The first projected x step is zero (zero linear cost and dual start).
+    // The first multiplier update then exposes each initial sigma as -lambda/b.
+    // A fixed coordinate contributes no curvature, even without presolve.
+    auto p = make(4, {}, {0, 0, 0, 0}, 2,
+                  {{0, 0, 1}, {0, 3, 10}, {1, 1, 1}, {1, 2, 1}}, {100, 100}, 1,
+                  {-1000, -1000, -1000, 0}, {1000, 1000, 1000, 0});
+    Settings s;
+    s.ruiz_sweeps = 0;
+    s.gamma_margin = 1;
+    s.outer_limit = 1;
+    s.inner_abs = s.inner_rel = 1e6;
+    s.row_penalty_shift_ratio = 1;
+    auto first = [&] {
+        auto r = solve(p, s, backend);
+        check(r.completed_outer_updates == 1 && r.inner_iterations == 1 && r.x == Vector(4, 0),
+              "initial penalty probe must use one completed zero-primal step");
+        return r.lambda;
+    };
+    check(first() == Vector({-100, -50}), "row shift uses the squared norm on movable coordinates");
+    s.eliminate_fixed_variables = 1;
+    check(first() == Vector({-100, -50}), "row shift is consistent with eliminating a fixed column");
+    s.penalty_shift_ratio = 0.75;
+    check(first() == Vector({-100, -75}), "a stronger shared shift floor still applies");
+    s.penalty_cap = 0.25;
+    check(first() == Vector({-25, -25}), "the row floor respects the configured cap");
+    s.penalty_cap = 1e9;
+    s.penalty_shift_ratio = 0;
+    s.row_penalty_shift_ratio = 1e6;
+    check(first() == Vector({-1e6, -1e6}), "the row floor respects the startup ceiling");
+    // After presolve and Ruiz scaling the two nonzero rows have squared
+    // lengths 1 and 2. Unscaling the multipliers adds a second row factor.
+    p.A = SparseMatrix::from_entries(2, 4, {{0, 0, 4}, {0, 3, 10}, {1, 1, 9}, {1, 2, 9}});
+    s.ruiz_sweeps = 8;
+    s.row_penalty_shift_ratio = 1;
+    const auto lambda = first();
+    check(std::abs(lambda[0] + 25) < 1e-10 && std::abs(lambda[1] + 50.0 / 9) < 1e-10,
+          "penalty normalization uses the scaled matrix");
+    for (double invalid : {-1.0, infinity, std::numeric_limits<double>::quiet_NaN()}) {
+        s.row_penalty_shift_ratio = invalid;
+        bool rejected = false;
+        try {
+            s.validate();
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        check(rejected, "invalid row shift ratio");
+    }
+    s = Settings{};
+    s.row_penalty_shift_ratio = 1;
+    s.penalty_metric_anderson = 1;
+    s.center_tolerance_floor = s.original_coordinate_stop = 1;
+    s.gamma_margin = 1;
+    s.kkt_pass_limit = 20000;
+    auto solved = solve(p, s, backend);
+    stationary(solved, s.abs_tol);
+    check(solved.lambda[1] <= 0 && solved.x[3] == 0, "weighted solve respects signs and fixed bounds");
+    s.penalty_metric_anderson = 2;
+    bool rejected = false;
+    try {
+        s.validate();
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    check(rejected, "penalty metric is a binary option");
+}
+
+void test_anderson_metric() {
+    Cpu device;
+    Arena<Cpu> memory(device);
+    Settings s;
+    const double sigma = 4;
+    const AndersonMetric metric{1, 2, &sigma};
+    auto step = [&](double gain, int first_inequality) {
+        s.anderson_max_gain = gain;
+        Anderson<Cpu> aa(memory, 2, s);
+        double start[] = {0, 0}, next[] = {1, 0}, output[] = {1, 1};
+        aa.apply(start, next, first_inequality, metric);
+        aa.apply(next, output, first_inequality, metric);
+        check(output[0] == 1, "the Anderson correction uses unscaled state differences");
+        return output[1];
+    };
+    // Weighted residuals (2,0) and (0,1/2) give a coefficient of 1/17
+    // before regularization. The same metric must bound the correction.
+    check(std::abs(step(0.1, 2) - (1 - 1 / (17 * (1 + s.anderson_ridge)))) < 1e-12,
+          "Anderson uses the proximal and inverse penalty weights");
+    check(step(0.05, 2) == 1 && step(0.1, 1) == 0,
+          "metric Anderson retains the gain safeguard and sign projection");
+}
+
+void test_joint_updates(Backend backend) {
+    RowProgress history;
+    auto observe = [&](double sigma, double violation, double dual = 0) {
+        return history.floor(sigma, 2, violation, violation, 0, -1, true, 1, 0.01, dual, 10, 2, 0.75);
+    };
+    check(observe(2, 4) == 2 && observe(2.5, 4) == 2.5 && observe(3, 4) == 4,
+          "row growth credits partial increases within the window");
+    check(observe(4, 4) == 4 && observe(6, 4) == 6 && observe(9, 4) == 9,
+          "ordinary growth meeting the floor cannot compound a second increase");
+    check(observe(9, 4) == 9 && observe(9, 4) == 9 && observe(9, 4, 80) == 9 &&
+              observe(9, 1) == 9 && observe(9, 4) == 9,
+          "poor stationarity blocks increases and feasibility resets the window");
+    auto mixed = make(2, {}, {1, -2}, 3, {{0, 1, 1}, {1, 0, 1}, {2, 0, 1}},
+                      {0, 0, -1}, 1, {-10, -10}, {10, 10});
+    Settings s;
+    s.multiplier_fit_sweeps = 32;
+    const Vector x{0, 0}, start{0, 0, -2};
+    Vector lambda = start;
+    Residuals checked;
+    std::int64_t sweeps = 0;
+    Budget budget{Clock::now(), infinity, 2};
+    check(!fit_active_multipliers(mixed, x, lambda, s, budget, sweeps, checked) &&
+              lambda == start && budget.passes == 2, "incomplete mixed fit leaves multipliers unchanged");
+    budget.pass_limit = 60;
+    check(fit_active_multipliers(mixed, x, lambda, s, budget, sweeps, checked) &&
+              lambda[1] < 0 && lambda[2] == 0 && evaluate(mixed, x, lambda).passes(s.abs_tol, s.rel_tol),
+          "fit equality and active inequality multipliers with slack multiplier zero");
+    mixed.c[0] = -1; // A fit now requires a forbidden positive multiplier.
+    lambda = start;
+    budget.passes = 0;
+    check(!fit_active_multipliers(mixed, x, lambda, s, budget, sweeps, checked) && lambda == start,
+          "no sign-violating fit can commit");
+    auto p = make(1, {}, {0}, 1, {{0, 0, 100}}, {-4e-4}, 0, {0}, {0});
+    const Start hidden{{0}, {-1}};
+    s.stalled_row_growth = 2;
+    s.outer_limit = 7;
+    s.penalty_stall_window = 2;
+    s.penalty_cap = 50;
+    s.anderson_memory = 0;
+    auto fitted = solve(p, s, backend, hidden);
+    check(fitted.status == Status::stationary && fitted.equality_acceptance == EqualityAcceptance::multiplier_fit &&
+              fitted.lambda[0] == 0 && fitted.multiplier_fit_attempts == 1,
+          "feasible mixed fit ends the solve before growing a slack penalty");
+    s.multiplier_fit_sweeps = 0;
+    auto plain = solve(p, s, backend, hidden);
+    s.outer_trace_interval = 3;
+    auto sampled = solve(p, s, backend, hidden);
+    check(plain.outer_trace.empty() && sampled.kkt_passes == plain.kkt_passes && sampled.lambda == plain.lambda &&
+              sampled.boosted_rows == 2 && sampled.penalty_updates == 2 && sampled.outer_trace.size() == 5 &&
+              sampled.outer_trace[2].update == 3 && sampled.outer_trace[3].sigma_max == 40 &&
+              sampled.outer_trace[4].update == 6 && sampled.outer_trace[4].sigma_max == 40 &&
+              sampled.outer_trace[0].complementarity_ratio > 1,
+          "sample the input penalties before a capped update without changing the trajectory");
+    for (double value : {-1.0, 0.5, 1.0, infinity}) {
+        s.stalled_row_growth = value;
+        bool invalid = false;
+        try {
+            s.validate();
+        } catch (const std::invalid_argument&) {
+            invalid = true;
+        }
+        check(invalid, "invalid stalled row factor");
+    }
 }
 
 void test_adaptive_penalties(Backend backend) {
@@ -442,7 +627,10 @@ int main(int argc, char** argv) {
         test_slack_multiplier_repair(backend);
         test_feasibility_forcing(backend);
         test_tolerance_cadence(backend);
+        test_row_shift(backend);
+        test_anderson_metric();
         test_adaptive_penalties(backend);
+        test_joint_updates(backend);
         Settings s;
         s.abs_tol = s.rel_tol = 1e-8;
         s.time_limit = 10;
@@ -488,6 +676,9 @@ int main(int argc, char** argv) {
         check(result.inner_continuations > 0 && result.completed_outer_updates == full.completed_outer_updates &&
                   result.outer_calls == result.inner_continuations + result.completed_outer_updates,
               "resuming an unfinished subproblem does not count as a completed outer update");
+        check(result.inner_iterations == full.inner_iterations && result.rejected_steps == full.rejected_steps &&
+                  result.kkt_passes == full.kkt_passes,
+              "batch counters survive restarts and inner continuations");
         check(result.inner_tolerance_updates == full.inner_tolerance_updates && full.inner_tolerance_updates > 0,
               "continuing an unfinished inner solve must not advance the tolerance schedule");
         s.inner_limit = 40000;

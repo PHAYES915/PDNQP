@@ -112,7 +112,7 @@ bool original_descent_ray(const Problem& p, const Vector& ray, double tol) {
                                         [tol](double value) { return std::abs(value) <= tol; }));
 }
 Settings settings_for_problem(const Problem& p, Settings settings) {
-    if (settings.curvature_objective_scaling ||
+    if (settings.curvature_objective_scaling || settings.multiplier_fit_sweeps || settings.stalled_row_growth ||
         ((settings.equality_face_polish_steps || settings.equality_dual_projection_sweeps) &&
          p.A.rows > 0 && p.equalities == p.A.rows))
         settings.original_coordinate_stop = 1;
@@ -171,14 +171,19 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
     auto maxima = mem.template make<Maxima<8>>(1);
     const bool repair_slack = s.repair_slack_multipliers && eq < m;
     const bool adapt = s.adaptive_penalties && m > 0;
-    auto original_maxima = (s.original_coordinate_stop || repair_slack || adapt)
+    const bool boost = s.stalled_row_growth > 0 && m > 0;
+    auto original_maxima = (s.original_coordinate_stop || repair_slack || adapt || s.outer_trace_interval)
                                ? mem.template make<Maxima<12>>(1)
                                : nullptr;
     auto change = mem.template make<Maxima<1>>(1);
     auto row_stalls = adapt ? mem.template make<PenaltyStall>(m) : nullptr;
-    auto penalty_counts = adapt ? mem.template make<Sums<2>>(1) : nullptr;
+    auto progress = boost ? mem.template make<RowProgress>(m) : nullptr;
+    if (boost)
+        device.each(m, [=] PD_HD(int i) { progress[i] = RowProgress{}; });
+    auto penalty_counts = (adapt || boost) ? mem.template make<Sums<2>>(1) : nullptr;
     PenaltyStall primal_stall;
     auto sums = mem.template make<Sums<2>>(1);
+    auto sample_max = s.outer_trace_interval ? mem.template make<Maxima<5>>(1) : nullptr;
     OriginalCoordinates original_coordinates{};
     if (original_maxima) {
         double cost_norm = 1;
@@ -199,7 +204,7 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
             mem.put(reduction ? free_cost : full.c), mem.put(full.b), mem.put(original.lower), mem.put(original.upper),
             reduction ? mem.put(reduction->fixed_gradient) : nullptr,
             reduction ? mem.put(reduction->fixed_image) : nullptr, cost_norm,
-            s.curvature_objective_scaling ? scale : 0};
+            (s.original_coordinate_stop || repair_slack) ? scale : 0};
     }
     device.multiply(A, x, ax);
     device.multiply(Q, x, qx);
@@ -223,6 +228,8 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         return std::min(s.penalty_cap, std::clamp(value, 1e-4, 1e4));
     };
     double initial_penalty = bound_penalty(penalty);
+    if (s.penalty_shift_ratio > 0)
+        initial_penalty = std::max(initial_penalty, bound_penalty(s.penalty_shift_ratio * shift));
     bool adaptive_start = false;
     if (adapt && s.penalty_start_concentration > 0 && !s.scale_initial_penalty_by_rows &&
         m > 1 && initial.v[1] > 2 && std::isfinite(initial.v[1])) {
@@ -238,11 +245,22 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
             initial_penalty = std::max(initial_penalty, candidate);
         }
     }
-    fill(device, m, sigma, initial_penalty);
+    const double row_floor = s.row_penalty_shift_ratio * shift;
+    const double start_cap = std::min(s.penalty_cap, 1e4);
+    if (initial_penalty < std::min(start_cap, row_floor)) {
+        // Use the outer-scaled CSR directly, before the first inner Ruiz sweep.
+        // On CUDA the row-specific values stay on the device throughout.
+        device.each(m, [=] PD_HD(int i) {
+            sigma[i] = initial_row_penalty(A, i, lo, hi, initial_penalty, row_floor, start_cap);
+        });
+    } else {
+        fill(device, m, sigma, initial_penalty);
+    }
     InnerSolver<B> inner(mem, p, shift, s);
     Certificates<B> cert(mem, Q, A, At, p, dx_scale, row_scale, c, b, lo, hi, scale,
                          s.certificate_affine_polish_steps);
     Anderson<B> anderson(mem, n + m, s);
+    const AndersonMetric anderson_metric{n, std::sqrt(shift), s.penalty_metric_anderson && m ? sigma : nullptr};
     Budget budget{begun, s.time_limit, s.kkt_pass_limit};
     Result result;
     result.adaptive_penalty_start_used = adaptive_start;
@@ -258,19 +276,17 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         for (int i = 0; i < m; ++i)
             result.lambda[i] *= scaled.row[i] / scale;
     };
-    auto evaluate_full = [&](const Vector& multipliers, double* complementarity = nullptr) {
+    auto evaluate_full = [&](const Vector& multipliers, double& complementarity) {
         Vector lifted;
         if (reduction)
             lifted = reduction->lift(result.x, reduction->fixed_values);
         const auto& primal = reduction ? lifted : result.x;
         auto ax_full = full.A.multiply(primal);
-        if (complementarity) {
-            *complementarity = 0;
-            for (int i = full.equalities; i < m; ++i) {
-                double row_magnitude = std::max({1.0, std::abs(ax_full[i]), std::abs(full.b[i])});
-                double slack = (ax_full[i] - full.b[i]) / row_magnitude;
-                *complementarity = std::max(*complementarity, std::min(-multipliers[i], slack));
-            }
+        complementarity = 0;
+        for (int i = full.equalities; i < m; ++i) {
+            double row_magnitude = std::max({1.0, std::abs(ax_full[i]), std::abs(full.b[i])});
+            double slack = (ax_full[i] - full.b[i]) / row_magnitude;
+            complementarity = std::max(complementarity, std::min(-multipliers[i], slack));
         }
         return residuals_from_products(full, primal, multipliers, ax_full, full.Q.multiply(primal),
                                        full.A.transpose().multiply(multipliers));
@@ -304,9 +320,12 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
     center_abs = std::max(center_abs, center_abs_floor);
     center_rel = std::max(center_rel, center_rel_floor);
     bool new_problem = true, penalties_changed = true, have_previous_update = false;
+    Graph equilibrate_graph;
     bool full_kkt_verified = false;
     const bool polish_face = s.equality_face_polish_steps > 0 && eq > 0 && eq == m;
     const bool project_dual = s.equality_dual_projection_sweeps > 0 && eq > 0 && eq == m;
+    ProjectionProgress projection_progress;
+    MultiplierProgress fit_progress;
     std::int64_t next_face_update = 1, face_interval = 16;
     auto accept_face = [&](Start& trial, EqualityAcceptance method) {
         if (reduction) {
@@ -347,7 +366,7 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
             ++budget.passes;
             read_iterate();
             double original_complementarity;
-            result.residuals = evaluate_full(result.lambda, &original_complementarity);
+            result.residuals = evaluate_full(result.lambda, original_complementarity);
             if (result.residuals.passes(s.abs_tol, s.rel_tol) && original_complementarity <= complementarity_target &&
                 !budget.expired()) {
                 full_kkt_verified = true;
@@ -373,8 +392,17 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         ++result.outer_calls;
         result.inner_continuations += !new_problem;
         if (new_problem) {
-            if (penalties_changed)
-                inner.equilibrate(sigma);
+            if (penalties_changed) {
+                // The Ruiz sweeps use fixed addresses and read live penalties.
+                // Defer capture until a new set of penalties actually occurs.
+                if (!have_previous_update) {
+                    inner.equilibrate(sigma);
+                } else {
+                    if (!equilibrate_graph)
+                        equilibrate_graph = device.capture([&inner, sigma] { inner.equilibrate(sigma); });
+                    equilibrate_graph();
+                }
+            }
             inner.start(x, ax, center, lambda, sigma, c, b, lo, hi, shift);
             ++budget.passes; // H*w, B*w, B'*y at initialization constitute one KKT pass.
         }
@@ -420,6 +448,32 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
             break;
         }
         const bool primal_feasible = kkt.primal <= s.abs_tol + s.rel_tol * kkt.primal_scale;
+        // Observe the AL multiplier step before Anderson, optional terminal
+        // fitting and the next penalty decision. Never download the row vectors.
+        const auto update = result.completed_outer_updates;
+        if (s.outer_trace_interval && ((update & (update - 1)) == 0 || update % s.outer_trace_interval == 0)) {
+            const auto coordinates = original_coordinates;
+            device.reduce(m, sample_max, [=] PD_HD(int i) {
+                double value = lambda[i] * row_scale[i] / scale;
+                double step = (lambda[i] - old_state[n + i]) * row_scale[i] / scale;
+                double comp = 0;
+                if (i >= eq) {
+                    double image = coordinates.row_image(ax[i], i), rhs = coordinates.b[i];
+                    double slack = (image - rhs) / maximum(1, maximum(absolute(image), absolute(rhs)));
+                    comp = maximum(0, minimum(-value, slack));
+                }
+                return Maxima<5>{{absolute(value), absolute(step), sigma[i], 1 / sigma[i], comp}};
+            });
+            device.reduce(m, sums, [=] PD_HD(int i) { return Sums<2>{{sigma[i] / m, 0}}; });
+            auto peaks = read_scalar(device, sample_max);
+            double mean = read_scalar(device, sums).v[0];
+            result.outer_trace.push_back({update, budget.passes, result.penalty_updates, result.boosted_rows,
+                result.multiplier_fit_attempts, result.multiplier_fit_sweeps,
+                std::chrono::duration<double>(Clock::now() - begun).count(),
+                reconstructed.primal / (s.abs_tol + s.rel_tol * reconstructed.primal_scale),
+                reconstructed.stationarity / (s.abs_tol + s.rel_tol * reconstructed.dual_scale),
+                peaks.v[4] / complementarity_target, peaks.v[0], peaks.v[1], mean, peaks.v[2], m ? 1 / peaks.v[3] : 0});
+        }
         const bool scaled_passes = kkt.passes(s.abs_tol, s.rel_tol);
         const bool original_candidate = original_maxima &&
             (reconstructed.passes(s.abs_tol, s.rel_tol) || (scaled_passes && (reduction || !reconstruction_finite)));
@@ -429,7 +483,7 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
                 // for rounding and for the dual scale at eliminated variables.
                 read_iterate();
                 double complementarity = 0;
-                result.residuals = evaluate_full(result.lambda, s.curvature_objective_scaling ? &complementarity : nullptr);
+                result.residuals = evaluate_full(result.lambda, complementarity);
                 full_kkt_verified = result.residuals.passes(s.abs_tol, s.rel_tol) &&
                                     complementarity <= complementarity_target;
             }
@@ -448,17 +502,14 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
             device.download(scaled_ax.data(), ax, m * sizeof(double));
             for (int i = eq; i < m; ++i) {
                 double row_magnitude = std::max({1.0, std::abs(scaled_ax[i]), std::abs(p.b[i])});
-                bool slack = (scaled_ax[i] - p.b[i]) / row_magnitude > complementarity_target;
-                if (s.curvature_objective_scaling) {
-                    double image = scaled_ax[i] / scaled.row[i] + (reduction ? reduction->fixed_image[i] : 0);
-                    double magnitude = std::max({1.0, std::abs(image), std::abs(full.b[i])});
-                    slack |= (image - full.b[i]) / magnitude > complementarity_target;
-                }
-                if (slack)
+                double image = scaled_ax[i] / scaled.row[i] + (reduction ? reduction->fixed_image[i] : 0);
+                double magnitude = std::max({1.0, std::abs(image), std::abs(full.b[i])});
+                if ((scaled_ax[i] - p.b[i]) / row_magnitude > complementarity_target ||
+                    (image - full.b[i]) / magnitude > complementarity_target)
                     trial_lambda[i] = 0;
             }
             double complementarity = 0;
-            auto checked = evaluate_full(trial_lambda, s.curvature_objective_scaling ? &complementarity : nullptr);
+            auto checked = evaluate_full(trial_lambda, complementarity);
             if (budget.expired()) {
                 result.status = Status::time_limit;
                 break;
@@ -469,6 +520,21 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
                 result.slack_multipliers_repaired = true;
                 full_kkt_verified = true;
                 result.status = Status::stationary;
+                break;
+            }
+        }
+        // Refit only at a feasible primal point. A failed fit leaves the
+        // AL step, certificate differences and Anderson history untouched.
+        if (s.multiplier_fit_sweeps && m && reconstruction_finite &&
+            reconstructed.primal <= s.abs_tol + s.rel_tol * reconstructed.primal_scale &&
+            budget.passes + 3 <= budget.pass_limit && !budget.expired() &&
+            fit_progress.due(update, reconstructed.stationarity / (s.abs_tol + s.rel_tol * reconstructed.dual_scale))) {
+            read_iterate();
+            Start trial{reduction ? reduction->lift(result.x, reduction->fixed_values) : result.x, result.lambda};
+            ++result.multiplier_fit_attempts;
+            if (fit_active_multipliers(full, trial.x, trial.lambda, s, budget,
+                                       result.multiplier_fit_sweeps, result.residuals)) {
+                accept_face(trial, EqualityAcceptance::multiplier_fit);
                 break;
             }
         }
@@ -497,25 +563,34 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
                             result.certificate.size() * sizeof(double));
             break;
         }
-        if ((polish_face || project_dual) && result.completed_outer_updates >= next_face_update && reconstruction_finite &&
-            reconstructed.primal <= s.abs_tol + s.rel_tol * reconstructed.primal_scale &&
-            !budget.expired() && budget.passes + 1 <= budget.pass_limit) {
+        const bool feasible_face = (polish_face || project_dual) && reconstruction_finite &&
+            reconstructed.primal <= s.abs_tol + s.rel_tol * reconstructed.primal_scale;
+        const bool periodic = feasible_face && result.completed_outer_updates >= next_face_update;
+        // A short projection needs an initial audit, one sweep and a final check.
+        const bool near_target = feasible_face && project_dual && budget.passes + 3 <= budget.pass_limit &&
+                                 projection_progress.due(reconstructed, s);
+        if ((periodic || near_target) && !budget.expired() && budget.passes + 1 <= budget.pass_limit) {
             read_iterate();
             Start trial{reduction ? reduction->lift(result.x, reduction->fixed_values) : result.x, result.lambda};
             ++result.equality_face_attempts;
-            if (polish_face && polish_equality_face(full, trial.x, trial.lambda, s, budget, result.dual_polish_iterations,
-                                                    result.residuals)) {
+            if (periodic && polish_face && polish_equality_face(full, trial.x, trial.lambda, s, budget,
+                                                               result.dual_polish_iterations, result.residuals)) {
                 accept_face(trial, EqualityAcceptance::face_polish);
                 break;
             }
-            if (project_dual && project_equality_multipliers(full, trial.x, trial.lambda, s, budget,
-                                                             result.dual_projection_sweeps, result.residuals)) {
+            Settings projection = s;
+            if (!periodic)
+                projection.equality_dual_projection_sweeps = std::min(32, s.equality_dual_projection_sweeps);
+            if (project_dual && project_equality_multipliers(full, trial.x, trial.lambda, projection, budget,
+                                                            result.dual_projection_sweeps, result.residuals)) {
                 accept_face(trial, EqualityAcceptance::dual_projection);
                 break;
             }
-            // Repeated unsuccessful audits should consume a decreasing share of the solve.
-            next_face_update = result.completed_outer_updates + face_interval;
-            face_interval *= 2;
+            // Extra projections leave the periodic face checks on their original schedule.
+            if (periodic) {
+                next_face_update = result.completed_outer_updates + face_interval;
+                face_interval *= 2;
+            }
         }
         // Section 3.2.3, (17). QPALM's proportional update with a slower,
         // configurable growth ceiling. If an inactive row dominates enough to
@@ -536,7 +611,39 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         const double progress_fraction = s.penalty_stall_fraction;
         const double primal_ratio = track_rows ? reconstructed.primal / original_target : 0;
         const bool global_stall = adapt && primal_stall.observe(primal_ratio, window, progress_fraction);
-        if (track_rows) {
+        if (boost && !raise_penalties && reconstruction_finite && reconstructed.primal <= original_target &&
+            norms.v[7] <= complementarity_target) {
+            // The existing outer reduction has already certified all row
+            // targets. Reset the histories without a second host round trip.
+            device.each(m, [=] PD_HD(int i) {
+                progress[i] = RowProgress{};
+                old_residual[i] = residual[i];
+            });
+            penalties_changed = false;
+        } else if (boost && reconstruction_finite) {
+            const auto coordinates = original_coordinates;
+            const double balance = s.penalty_balance_limit, factor = s.stalled_row_growth;
+            const double dual_ratio = reconstructed.stationarity / (s.abs_tol + s.rel_tol * reconstructed.dual_scale);
+            device.reduce(m, penalty_counts, [=] PD_HD(int i) {
+                const double before = sigma[i], magnitude = absolute(residual[i]);
+                const bool stagnant = active[i] && magnitude > threshold * absolute(old_residual[i]);
+                double next = raise_penalties && stagnant
+                                  ? increased_penalty(before, magnitude, worst, growth, cap, uniform) : before;
+                const double image = coordinates.row_image(ax[i], i);
+                const double distance = image - coordinates.b[i];
+                const double physical_lambda = lambda[i] * row_scale[i] / scale;
+                const double floor = progress[i].floor(before, factor, distance, image, coordinates.b[i],
+                    physical_lambda, i < eq, original_target, complementarity_target, dual_ratio,
+                    balance, window, progress_fraction);
+                const double boosted = stagnant ? minimum(cap, floor) : before;
+                sigma[i] = maximum(next, boosted);
+                old_residual[i] = residual[i];
+                return Sums<2>{{double(sigma[i] > before), double(boosted > next)}};
+            });
+            auto counts = read_scalar(device, penalty_counts);
+            penalties_changed = counts.v[0] > 0;
+            result.boosted_rows += static_cast<std::int64_t>(counts.v[1]);
+        } else if (track_rows) {
             // Extension of (17). A row can remain infeasible in original units
             // even when the scaled guard freezes all penalties. Track the row
             // only while the ordinary rule gives it no increase.
@@ -591,6 +698,7 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
             copy(device, m, residual, old_residual);
             penalties_changed = false;
         }
+        result.penalty_updates += penalties_changed;
         have_previous_update = true;
         // Section 3.2.4, (18). Sample the displacement from the old center
         // after N completed outer updates and apply one tightening for the next QP.
@@ -627,7 +735,7 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         }
         // Section 3.2.7. Discard history whenever the map or feasibility regime changes.
         if (!penalties_changed && moved_center && primal_feasible)
-            anderson.apply(old_state, state, n + eq);
+            anderson.apply(old_state, state, n + eq, anderson_metric);
         else
             anderson.clear();
     }
@@ -652,7 +760,7 @@ Result solve_with_presolve(B& device, const Problem& p, const Settings& s, const
     if (!s.eliminate_fixed_variables)
         return solve_on(device, p, s, start, began);
     const bool keep_original_products =
-        s.original_coordinate_stop || (s.adaptive_penalties && p.A.rows > 0) ||
+        s.original_coordinate_stop || s.outer_trace_interval || (s.adaptive_penalties && p.A.rows > 0) ||
         (s.repair_slack_multipliers && p.equalities < p.A.rows);
     auto reduced = eliminate_fixed(p, start, keep_original_products);
     if (!reduced)
@@ -682,6 +790,19 @@ Result solve_with_presolve(B& device, const Problem& p, const Settings& s, const
             retry.adaptive_penalty_start_used |= result.adaptive_penalty_start_used;
             retry.adaptive_penalty_updates += result.adaptive_penalty_updates;
             retry.adaptive_row_increases += result.adaptive_row_increases;
+            for (auto& sample : retry.outer_trace) {
+                sample.update += result.completed_outer_updates;
+                sample.passes += result.kkt_passes;
+                sample.penalty_updates += result.penalty_updates;
+                sample.boosted_rows += result.boosted_rows;
+                sample.fit_attempts += result.multiplier_fit_attempts;
+                sample.fit_sweeps += result.multiplier_fit_sweeps;
+            }
+            retry.outer_trace.insert(retry.outer_trace.begin(), result.outer_trace.begin(), result.outer_trace.end());
+            retry.penalty_updates += result.penalty_updates;
+            retry.boosted_rows += result.boosted_rows;
+            retry.multiplier_fit_attempts += result.multiplier_fit_attempts;
+            retry.multiplier_fit_sweeps += result.multiplier_fit_sweeps;
             retry.equality_audits += result.equality_audits;
             retry.equality_face_attempts += result.equality_face_attempts;
             retry.dual_projection_sweeps += result.dual_projection_sweeps;

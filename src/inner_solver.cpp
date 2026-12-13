@@ -21,6 +21,15 @@ PD_HD inline void commit_component(double& current, double& mean, double trial, 
     // weight. Subtracting a much larger old value can erase the accepted one.
     mean = alpha == 1 ? trial : mean + alpha * (trial - mean);
 }
+PD_HD inline void copy_component(Point from, Point to, int m, int i) {
+    to.w[i] = from.w[i];
+    to.Hw[i] = from.Hw[i];
+    to.Bty[i] = from.Bty[i];
+    if (i < m) {
+        to.y[i] = from.y[i];
+        to.Bw[i] = from.Bw[i];
+    }
+}
 
 // Section 3.3.3, (23)-(25). Inner dual sign is opposite the outer sign.
 PD_HD inline Maxima<4> point_residual(const InnerData& a, const Point& p, int i) {
@@ -230,14 +239,8 @@ void InnerSolver<B>::start(const double* x, const double* ax, const double* cent
     device.multiply(a.H, p.w, p.Hw);
     device.multiply(a.B, p.w, p.Bw);
     device.multiply(a.Bt, p.y, p.Bty);
-    set_point(p, averaged);
-    copy(device, a.size, p.w, reference_w);
-    copy(device, a.m, p.y, reference_y);
     TrialControl initial{settings.initial_weight, 1, 1, 0, 0, 0, 0, 0, 0};
-    // Algorithm 4 takes an initial positive weight. It is configurable because
-    // the residual-QP linear cost contains outer multipliers and changes at every call.
-    auto state = control;
-    device.each(1, [=] PD_HD(int) { *state = initial; });
+    host_control = initial;
     if (!trial_graph) {
         trial_graph = device.capture([this] { trial(); });
         check_graph = device.capture([this] { check_points(true); });
@@ -246,10 +249,22 @@ void InnerSolver<B>::start(const double* x, const double* ax, const double* cent
         restart_graph[0] = device.capture([this] { restart(current); });
         restart_graph[1] = device.capture([this] { restart(averaged); });
     }
+    // Initialize the average and restart references in the same traversal as
+    // the initial residual. All products are ready before this kernel runs.
     auto measured = &metrics->initial;
-    device.reduce(a.size, measured, [=] PD_HD(int i) { return point_residual(a, p, i); });
+    auto avg = averaged;
+    auto rw = reference_w, ry = reference_y;
+    device.reduce(a.size, measured, [=] PD_HD(int i) {
+        copy_component(p, avg, a.m, i);
+        rw[i] = p.w[i];
+        if (i < a.m)
+            ry[i] = p.y[i];
+        return point_residual(a, p, i);
+    });
+    auto state = control;
     auto result = check;
     device.each(1, [=] PD_HD(int) {
+        *state = initial;
         auto r = measured->v;
         result->baseline = maximum(r[0] / r[1], r[2] / r[3]);
         result->previous_ratio = infinity;
@@ -337,15 +352,7 @@ template <class B> void InnerSolver<B>::trial() {
 }
 template <class B> void InnerSolver<B>::set_point(Point from, Point to) {
     int m = data.m;
-    device.each(data.size, [=] PD_HD(int i) {
-        to.w[i] = from.w[i];
-        to.Hw[i] = from.Hw[i];
-        to.Bty[i] = from.Bty[i];
-        if (i < m) {
-            to.y[i] = from.y[i];
-            to.Bw[i] = from.Bw[i];
-        }
-    });
+    device.each(data.size, [=] PD_HD(int i) { copy_component(from, to, m, i); });
 }
 template <class B> void InnerSolver<B>::check_points(bool allow_restart) {
     auto a = data;
@@ -445,7 +452,9 @@ template <class B> InnerStatus InnerSolver<B>::advance(double abs_tol, double re
         last_abs_tol = abs_tol;
         last_rel_tol = rel_tol;
     }
-    TrialControl ctl = read_scalar(device, control);
+    // start() resets the counts. Only trial batches change them, and each
+    // batch already downloads them. A restart never changes either count.
+    auto& ctl = host_control;
     const auto end = ctl.accepted + settings.inner_limit;
     while (ctl.accepted < end) {
         if (budget.expired())

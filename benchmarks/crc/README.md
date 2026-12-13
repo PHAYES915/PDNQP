@@ -1,5 +1,7 @@
 # Reproduce the 107 CUTEst cases on Pitt CRC
 
+For the December 13 multiplier and row-penalty experiment, use the [separate staged plan](joint_plan.md). This page describes the earlier 46-hour reproduction.
+
 Run both PDNQP accuracy profiles on the same GPU, with a single service-unit budget for compilation, tests, pilots, and measurements. The release includes 107 dimension-checked models and their SHA-256 digests. The paper used an 80 GB H100. This experiment uses one 80 GB A100-SXM4 on Pitt’s GPU cluster, partition `a100_nvlink`. The numerical targets are directly testable. The time comparison is specific to the A100. [PDNQP paper, §4.1, Table 2 and Appendix D](https://arxiv.org/pdf/2609.19557) · [Pitt GPU specifications](https://crc.pitt.edu/overview-crc-services/computing-hardware)
 
 This release builds the A100-tested outer solver from source with the center tolerance floor, original-coordinate stopping, short-row sparse products, and the Lanczos proximal shift. The same structure rule used in the paired runs selects fixed-variable elimination, row-scaled initial penalties, and a 24-step inner check interval for large, mostly-fixed equality problems. The selected penalty is 60 at standard accuracy and 180 at high accuracy. High-accuracy calls allow 30 iterations of multiplier polishing. Both profiles use zero starts and initialize the CUDA context before timing. The solver settings and their effective per-case selections are recorded in the run.

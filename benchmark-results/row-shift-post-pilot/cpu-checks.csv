@@ -1,0 +1,13 @@
+index,problem,profile,arm,repair,status,strict,completed_outer_updates,kkt_passes,equality_acceptance,equality_face_attempts,dual_projection_sweeps,slack_multiplier_repair_attempts,primal_ratio,dual_ratio,comp_ratio,external_objective
+0,SOSQP2,high,both-face-row-shift-metric,False,pass_limit,False,3484,450000,none,8,0,0,1.6984386264016237e-06,1.338052326515144,0.0,-1248.7008678709315
+1,SOSQP2,high,both-face-row-shift-metric-projection,False,stationary,True,3358,438009,dual_projection,11,336,0,7.276230353498231e-06,0.9969270820407236,0.0,-1248.700867760915
+2,SOSQP2,standard,both-face-row-shift-metric,False,stationary,True,402,68553,none,5,0,0,0.0006989681092585129,0.9334411893213193,0.0,-1248.6955940497564
+3,SOSQP2,standard,both-face-row-shift-metric-projection,False,stationary,True,402,68904,none,9,288,0,0.0006989681092585129,0.9334411893213193,0.0,-1248.6955940497564
+4,QPNBLEND,standard,baseline,False,stationary,True,1172,325453,none,0,0,0,0.012201083713300758,0.8405839152637071,0.28688004674141954,-0.008377996316355513
+5,QPNBLEND,standard,baseline,True,stationary,True,1172,326469,none,0,0,1016,0.012201083713300758,0.8405839152637071,0.28688004674141954,-0.008377996316355513
+6,QPNBLEND,standard,row-shift-metric,False,stationary,True,1074,297993,none,0,0,0,0.006766838766715259,0.955058117395879,0.3613748059795238,-0.008289590794441998
+7,QPNBLEND,standard,row-shift-metric,True,stationary,True,1074,298932,none,0,0,939,0.006766838766715259,0.955058117395879,0.3613748059795238,-0.008289590794441998
+8,A5NSDSIL,standard,projection-row-shift-metric,False,stationary,True,97,39208,dual_projection,3,20480,0,0.027289154927030896,0.9971939883720339,0.0,1.573579678416076
+9,STNQP1,standard,both-face-row-shift-metric-projection,False,stationary,True,46,10031,face_polish,1,0,0,0.9914367720920877,0.7642003197540143,0.0,-311684.46602223575
+10,BLOCKQP1,standard,both-face-row-shift-metric-projection,False,stationary,True,19,4068,none,0,0,0,0.00395633532126549,0.8744898154761094,-0.0,4.999805347032847
+11,NCVXQP4,standard,both-face-row-shift-metric-projection,False,stationary,True,65,18129,none,0,0,0,0.8337154130466385,0.07355764991336633,0.0,-9385787137.458715

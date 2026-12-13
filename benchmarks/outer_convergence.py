@@ -14,6 +14,7 @@ from work_budget import probe
 ROOT = Path(__file__).resolve().parents[1]
 CAMPAIGN = json.loads((ROOT / "benchmarks/crc/experiment.json").read_text())["solver_settings"]
 ARMS = {"baseline": [], "uniform": ["uniform_penalty_growth=1"],
+        "shift": ["penalty_shift_ratio=1"], "row-shift": ["row_penalty_shift_ratio=1"],
         "stop8": ["stop_check_interval=8"], "forcing": ["feasibility_forcing_fraction=0.05"],
         "curvature": ["curvature_objective_scaling=1"],
         "both": ["uniform_penalty_growth=1", "curvature_objective_scaling=1"],
@@ -21,6 +22,14 @@ ARMS = {"baseline": [], "uniform": ["uniform_penalty_growth=1"],
         "projection": ["uniform_penalty_growth=1", "curvature_objective_scaling=1",
                        "equality_dual_projection_sweeps=8192"],
         "both-face": ["uniform_penalty_growth=1", "curvature_objective_scaling=1", "equality_face_polish_steps=300"]}
+for floor in ("shift", "row-shift"):
+    ARMS["both-face-" + floor] = ARMS["both-face"] + ARMS[floor]
+for policy in ("row-shift", "both-face", "both-face-shift", "both-face-row-shift"):
+    ARMS[policy + "-metric"] = ARMS[policy] + ["penalty_metric_anderson=1"]
+ARMS["both-face-row-shift-no-aa"] = ARMS["both-face-row-shift"] + ["anderson_memory=0"]
+ARMS["projection-row-shift-metric"] = ARMS["projection"] + ARMS["row-shift-metric"]
+ARMS["both-face-row-shift-metric-projection"] = ARMS["both-face-row-shift-metric"] + [
+    "equality_dual_projection_sweeps=32"]
 
 
 def run(exe, name, profile, arm, cap, seconds):

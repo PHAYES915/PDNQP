@@ -64,6 +64,7 @@ template <class Backend> class InnerSolver {
     Point current{}, averaged{}, candidate{};
     double *reference_w, *reference_y, *warm_dual;
     TrialControl* control;
+    TrialControl host_control{}; // Accepted/rejected counts at the last batch boundary.
     CheckControl* check;
     double last_abs_tol = -1, last_rel_tol = -1;
     CheckMetrics* metrics;

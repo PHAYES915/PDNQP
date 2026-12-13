@@ -148,6 +148,11 @@ void Settings::validate() const {
     require(equality_face_polish_steps >= 0, "equality_face_polish_steps must be nonnegative");
     require(equality_dual_projection_sweeps >= 0, "equality_dual_projection_sweeps must be nonnegative");
     require(penalty_stall_window > 0, "penalty_stall_window must be positive");
+    require(stalled_row_growth == 0 || (std::isfinite(stalled_row_growth) && stalled_row_growth > 1),
+            "stalled_row_growth must be zero or a finite number above one");
+    require(!adaptive_penalties || !stalled_row_growth, "choose one row recovery policy");
+    require(multiplier_fit_sweeps >= 0 && outer_trace_interval >= 0,
+            "multiplier_fit_sweeps and outer_trace_interval must be nonnegative");
     require(adaptive_penalties == 0 || adaptive_penalties == 1, "adaptive_penalties must be 0 or 1");
     require(uniform_penalty_growth == 0 || uniform_penalty_growth == 1, "uniform_penalty_growth must be 0 or 1");
     require(curvature_objective_scaling == 0 || curvature_objective_scaling == 1,
@@ -157,6 +162,12 @@ void Settings::validate() const {
     require(penalty_start_concentration >= 0 && penalty_start_concentration <= 1,
             "penalty_start_concentration must be between zero and one");
     require(positive(penalty_balance_limit), "penalty_balance_limit must be finite and positive");
+    require(std::isfinite(penalty_shift_ratio) && penalty_shift_ratio >= 0,
+            "penalty_shift_ratio must be finite and nonnegative");
+    require(std::isfinite(row_penalty_shift_ratio) && row_penalty_shift_ratio >= 0,
+            "row_penalty_shift_ratio must be finite and nonnegative");
+    require(penalty_metric_anderson == 0 || penalty_metric_anderson == 1,
+            "penalty_metric_anderson must be 0 or 1");
     require((eliminate_fixed_variables == 0 || eliminate_fixed_variables == 1) &&
                 (scale_initial_penalty_by_rows == 0 || scale_initial_penalty_by_rows == 1) &&
                 (short_row_spmv == 0 || short_row_spmv == 1) &&
