@@ -1,6 +1,6 @@
 # Reproducing the solver settings comparison
 
-December 14, 2026 · CPU · Windows · GCC 16.1.0 · C++17 · `-O3 -DNDEBUG`
+December 14, 2026 · Candidate source `18df80a` · CPU · Windows · GCC 16.1.0 · C++17 · `-O3 -DNDEBUG`
 
 ## What each baseline tests
 
