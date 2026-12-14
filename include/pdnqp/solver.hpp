@@ -42,21 +42,21 @@ struct PenaltyTuning {
     double penalty_threshold = 0.25;
     double penalty_growth = 1.1;
     int scale_initial_penalty_by_rows = 0;
-    int adaptive_penalties = 0; // Adapt the starting penalty and recover persistent original-row violations.
-    int penalty_stall_window = 16; // Updates to observe before a row can receive an extra increase.
-    double penalty_stall_fraction = 0.75; // Remaining fraction of the reference violation that counts as progress.
-    double penalty_start_concentration = 0.5; // Minimum share of squared violation from one row. Zero disables.
-    double penalty_shift_ratio = 0; // Initial penalty floor relative to the scaled proximal shift.
-    double penalty_balance_limit = 10; // Largest stationarity/feasibility error ratio permitting extra growth.
-    int uniform_penalty_growth = 0; // Give each row passing (17)'s progress test the full configured increase.
-    double row_penalty_shift_ratio = 0; // Per-row shift floor divided by max(1, squared scaled free-row norm).
-    double stalled_row_growth = 0; // Zero disables. Otherwise a factor > 1 at a stalled row, once per window.
+    int adaptive_penalties = 0;               // Adapt the start and recover stalled original rows.
+    int penalty_stall_window = 16;            // Completed updates to wait before extra growth.
+    double penalty_stall_fraction = 0.75;     // Progress means error at or below this share of the reference.
+    double penalty_start_concentration = 0.5; // Minimum share of squared error in one row. Zero disables.
+    double penalty_shift_ratio = 0;           // Initial penalty floor relative to the scaled proximal shift.
+    double penalty_balance_limit = 10;        // Maximum dual/primal error ratio for extra growth.
+    int uniform_penalty_growth = 0;           // Use the full factor for each row passing (17).
+    double row_penalty_shift_ratio = 0;       // Shift floor over max(1, squared scaled free-row norm).
+    double stalled_row_growth = 0;            // Factor > 1 once per stalled window. Zero disables.
     int original_feasibility_guard = 0;
     int balance_penalty_growth = 0, stalled_row_batch = 0, penalty_stall_passes = 0;
-    int stall_eligibility = 0; // Preserve an ineligible row's window and recognize stale slack.
-    int stalled_slack_clear = 0; // Clear persistently slack multipliers on feasible iterates.
-    int equality_growth_hold = 0; // Try restoration and pause growth when both sigma and lambda surge.
-    int penalty_decrease_budget = 0; // Maximum finite reversals of growth per original-feasible row.
+    int stall_eligibility = 0;       // Preserve an ineligible row's window and recognize stale slack.
+    int stalled_slack_clear = 0;     // Clear persistently slack multipliers on feasible iterates.
+    int equality_growth_hold = 0;    // Try restoration and pause growth when both sigma and lambda surge.
+    int penalty_decrease_budget = 0; // Growth reversals per row feasible in original units.
 };
 
 struct InnerTuning {
@@ -67,47 +67,47 @@ struct InnerTuning {
     double step_shrink = 0.5, initial_weight = 1;
     int rejection_limit = 24, check_interval = 96;
     double restart_sufficient = 0.2, restart_necessary = 0.8, restart_fraction = 0.36;
-    int stop_check_interval = 0; // Optional extra inner KKT checks between restart checks.
-    double feasibility_forcing_fraction = 0; // Floor inner tolerances using the remaining primal infeasibility.
-    int inner_tolerance_update_interval = 1; // Completed outer updates per tightening of the inner tolerances.
-    int scaled_primal_mass = 0; // Use the scaled H and B column sums alone.
-    int consistent_dual_start = 0; // Use the negative projected AL multiplier at the warm-start x.
+    int stop_check_interval = 0;             // Optional extra inner KKT checks between restart checks.
+    double feasibility_forcing_fraction = 0; // Floor inner targets using primal infeasibility.
+    int inner_tolerance_update_interval = 1; // Completed updates per inner tolerance change.
+    int scaled_primal_mass = 0;              // Use the scaled H and B column sums alone.
+    int consistent_dual_start = 0;           // Use the negative projected AL multiplier at the warm-start x.
     int persist_primal_weight = 0, min_weight_epoch = 0;
     double step_recovery = 0; // Fractional recovery below the base step.
     int tighten_on_center_move = 0;
-    double step_expansion_cap = 1; // Above 1, expand accepted steps and retain them at unchanged scaling.
+    double step_expansion_cap = 1; // Above one, keep step growth while scaling is fixed.
 };
 
 struct ScalingTuning {
     double gamma_margin = 0.01;
     int lanczos_steps = 96;
     int eliminate_fixed_variables = 0;
-    int selective_tuning = 0; // Legacy standard-accuracy, mostly-fixed equality policy.
-    int curvature_objective_scaling = 0; // Include the column-scaled Hessian infinity norm in objective scaling.
+    int selective_tuning = 0;            // Legacy standard-accuracy, mostly-fixed equality policy.
+    int curvature_objective_scaling = 0; // Include the scaled Hessian infinity norm.
 };
 
 struct ConvergenceTuning {
     double center_abs = 1, center_rel = 1;
     double center_rate = 0.95;
-    int center_tolerance_floor = 0; // Keep the center feasibility threshold at least as large as the outer target.
-    int original_coordinate_stop = 0; // Require the original-model KKT test before reporting stationarity.
+    int center_tolerance_floor = 0;   // Keep the center target at least as large as the outer target.
+    int original_coordinate_stop = 0; // Require original-model KKT for stationarity.
     int original_complementarity = 0;
     int certificate_polish_steps = 32, certificate_affine_polish_steps = 4096;
 };
 
 struct PolishTuning {
-    int original_equality_audit = 0; // Check a stalled feasible point in original coordinates.
-    int equality_dual_polish_steps = 0; // Positive values also enable the audit and cap each LSQR solve.
-    int repair_slack_multipliers = 0; // Try clearing inactive inequality multipliers before the final KKT check.
-    int equality_face_polish_steps = 0; // Max LSQR steps per original-coordinate equality candidate. Zero disables.
-    int equality_dual_projection_sweeps = 0; // Max cyclic projections on multiplier conditions per feasible-point audit.
-    int multiplier_fit_sweeps = 0; // Bounded original-coordinate multiplier fitting, including inequalities.
+    int original_equality_audit = 0;         // Check a stalled feasible point in original coordinates.
+    int equality_dual_polish_steps = 0;      // Positive values also enable the audit and cap each LSQR solve.
+    int repair_slack_multipliers = 0;        // Try clearing inactive multipliers before the last KKT check.
+    int equality_face_polish_steps = 0;      // LSQR cap per equality face candidate. Zero disables.
+    int equality_dual_projection_sweeps = 0; // Multiplier projection sweeps per feasible audit.
+    int multiplier_fit_sweeps = 0;           // Original-coordinate fits, including inequalities.
     int active_set_fit = 0, multiplier_fit_stall_checks = 0;
     double multiplier_fit_ratio = 16;
     int feasibility_polish_sweeps = 0; // Bounded box/equality restoration with full KKT verification.
-    int restoration_refit_sweeps = 0; // Total corrective multiplier sweeps per restoration attempt.
-    double polish_pass_fraction = 0; // Positive selects the shared terminal schedule and work ceiling.
-    int joint_polish_steps = 0; // Optional active-face MINRES iterations under the shared ceiling.
+    int restoration_refit_sweeps = 0;  // Total corrective multiplier sweeps per restoration attempt.
+    double polish_pass_fraction = 0;   // Positive selects the shared terminal schedule and work ceiling.
+    int joint_polish_steps = 0;        // Optional active-face MINRES iterations under the shared ceiling.
 };
 
 struct AndersonTuning {
@@ -117,7 +117,7 @@ struct AndersonTuning {
 
 struct CudaTuning {
     int fuse_short_row_dual = 0; // Fuse eligible B*w with the trial dual update.
-    int warp_mass = 0; // Parallel CUDA mass sums on long rows. Changes summation order.
+    int warp_mass = 0;           // Parallel CUDA mass sums on long rows. Changes summation order.
 };
 
 struct SolverPolicies {
@@ -128,27 +128,46 @@ struct SolverPolicies {
     Policy polish_policy = Policy::manual;
 };
 
-struct Settings : SolverPolicies, PenaltyTuning, InnerTuning, ScalingTuning, ConvergenceTuning,
-                  PolishTuning, AndersonTuning, CudaTuning {
+struct Settings : SolverPolicies,
+                  PenaltyTuning,
+                  InnerTuning,
+                  ScalingTuning,
+                  ConvergenceTuning,
+                  PolishTuning,
+                  AndersonTuning,
+                  CudaTuning {
     double abs_tol = 1e-4, rel_tol = 1e-4;
     int outer_limit = 2147483647;
     double time_limit = infinity, kkt_pass_limit = infinity;
     int inner_limit = 40000;
     double sigma_init = 20, penalty_cap = 1e9;
     int anderson_memory = 5, ruiz_sweeps = 8;
-    int penalty_metric_anderson = 0; // Fit and bound Anderson corrections in the proximal and dual metrics.
-    int short_row_spmv = 0; // Experimental CUDA path for repeated products with short CSR rows.
+    int penalty_metric_anderson = 0; // Use proximal and dual metrics for the fit and gain bound.
+    int short_row_spmv = 0;          // Experimental CUDA path for repeated products with short CSR rows.
     double certificate_tol = 1e-7;
     int certified_proximal_shift = 0; // Guarantee positive shifted curvature using a sparse row bound.
-    int outer_trace_interval = 0; // Sample completed multiplier updates. Zero avoids the diagnostic reductions.
+    int outer_trace_interval = 0;     // Updates per sample. Zero avoids diagnostic reductions.
 
+    // One tolerance rule for stopping and all original-coordinate corrections.
+    double target(double scale) const { return abs_tol + rel_tol * scale; }
     Settings resolved(const Problem&) const;
     void validate() const;
 };
 
 enum class Backend { cpu, cuda };
-enum class EqualityAcceptance { none, original_point, polished_multipliers, face_start, face_polish, dual_projection,
-                                multiplier_fit, feasibility_polish, restoration_refit, joint_polish, slack_repair };
+enum class EqualityAcceptance {
+    none,
+    original_point,
+    polished_multipliers,
+    face_start,
+    face_polish,
+    dual_projection,
+    multiplier_fit,
+    feasibility_polish,
+    restoration_refit,
+    joint_polish,
+    slack_repair
+};
 enum class Status {
     stationary,
     primal_infeasible,
@@ -167,7 +186,9 @@ struct Start {
 };
 struct Residuals {
     double primal = 0, stationarity = 0, primal_scale = 1, dual_scale = 1;
+    bool finite() const;
     bool passes(double absolute, double relative) const;
+    bool passes(const Settings& s) const { return passes(s.abs_tol, s.rel_tol); }
 };
 struct OuterSample {
     std::int64_t update, passes, penalty_updates, boosted_rows, fit_attempts, fit_sweeps;
@@ -196,7 +217,8 @@ struct Result {
     std::int64_t adaptive_penalty_updates = 0, adaptive_row_increases = 0;
     std::int64_t completed_outer_updates = 0, inner_continuations = 0, equality_face_attempts = 0;
     std::int64_t dual_projection_sweeps = 0;
-    std::int64_t penalty_updates = 0, boosted_rows = 0, multiplier_fit_attempts = 0, multiplier_fit_sweeps = 0;
+    std::int64_t penalty_updates = 0, boosted_rows = 0, multiplier_fit_attempts = 0,
+                 multiplier_fit_sweeps = 0;
     std::int64_t equilibrations = 0, audit_transposes = 0, slack_clears = 0, slack_reactivations = 0;
     std::int64_t balanced_skips = 0, feasibility_attempts = 0, feasibility_sweeps = 0, fit_sweep_attempts = 0;
     std::int64_t inner_restarts = 0, center_moves = 0, anderson_steps = 0;

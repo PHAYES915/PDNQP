@@ -1,5 +1,7 @@
 #pragma once
-#include "inner_solver.hpp"
+#include "budget.hpp"
+#include <algorithm>
+#include <cmath>
 
 namespace pdnqp {
 // Count only host work after the iterate download. Do not synchronize CUDA
@@ -23,18 +25,17 @@ struct PolishSchedule {
         const double f = s.polish_pass_fraction;
         const auto used = r.polish_passes + (prefix ? prefix->polish_passes : 0);
         const auto prior = prefix ? prefix->kkt_passes : 0;
-        const double limit = std::isfinite(budget.pass_limit) ? (budget.pass_limit + prior) * f :
-                             f == 1 ? infinity : (budget.passes + prior - used) * f / (1 - f);
+        const double limit = std::isfinite(budget.pass_limit) ? (budget.pass_limit + prior) * f
+                             : f == 1                         ? infinity
+                                                              : (budget.passes + prior - used) * f / (1 - f);
         return std::max(0.0, std::min(budget.pass_limit - budget.passes, std::floor(limit) - used));
     }
     bool due(std::int64_t update, double dual, bool fit, bool joint, bool restore, double credit) {
-        if (!(fit || joint || restore) || credit < (fit ? 2 : 4))
-            return false;
+        if (!(fit || joint || restore) || credit < (fit ? 2 : 4)) return false;
         // Do not miss the first feasible iterate, a halving of the remaining
         // dual gap, or the first restoration opportunity during backoff.
         const bool progress = (fit && (!tried_fit || dual <= threshold)) || (restore && !tried_restore);
-        if (update < next && !progress)
-            return false;
+        if (update < next && !progress) return false;
         if (fit) {
             threshold = dual > 1 ? 1 + (dual - 1) / 2 : -1;
             tried_fit = true;

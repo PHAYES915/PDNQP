@@ -24,11 +24,12 @@ inline std::string model_sha256(const std::string& path) {
     std::array<Word, 8> state = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                                  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     std::array<unsigned char, 64> block{};
-    auto rotate = [](Word x, int n) { return (x >> n) | (x << (32 - n)); };
+    auto rotate = [](Word x, int n) {
+        return (x >> n) | (x << (32 - n));
+    };
     auto compress = [&] {
         Word w[64]{};
-        for (int i = 0; i < 64; ++i)
-            w[i / 4] = (w[i / 4] << 8) | block[i];
+        for (int i = 0; i < 64; ++i) w[i / 4] = (w[i / 4] << 8) | block[i];
         for (int i = 16; i < 64; ++i) {
             Word x = w[i - 15], y = w[i - 2];
             w[i] = w[i - 16] + (rotate(x, 7) ^ rotate(x, 18) ^ (x >> 3)) + w[i - 7] +
@@ -48,8 +49,7 @@ inline std::string model_sha256(const std::string& path) {
             a = t1 + t2;
         }
         int i = 0;
-        for (Word value : {a, b, c, d, e, f, g, h})
-            state[i++] += value;
+        for (Word value : {a, b, c, d, e, f, g, h}) state[i++] += value;
     };
     std::ifstream file(path, std::ios::binary);
     std::uint64_t bits = 0;
@@ -57,8 +57,7 @@ inline std::string model_sha256(const std::string& path) {
         compress();
         bits += 512;
     }
-    if (!file.eof() || file.bad())
-        throw std::runtime_error("cannot hash model: " + path);
+    if (!file.eof() || file.bad()) throw std::runtime_error("cannot hash model: " + path);
     auto n = file.gcount();
     bits += 8 * n;
     block[n++] = 0x80;
@@ -67,13 +66,11 @@ inline std::string model_sha256(const std::string& path) {
         compress();
         block.fill(0);
     }
-    for (int i = 0; i < 8; ++i)
-        block[63 - i] = static_cast<unsigned char>(bits >> (8 * i));
+    for (int i = 0; i < 8; ++i) block[63 - i] = static_cast<unsigned char>(bits >> (8 * i));
     compress();
     std::ostringstream hex;
     hex << std::hex << std::setfill('0');
-    for (Word value : state)
-        hex << std::setw(8) << value;
+    for (Word value : state) hex << std::setw(8) << value;
     return hex.str();
 }
 } // namespace pdnqp

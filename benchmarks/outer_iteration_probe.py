@@ -35,23 +35,22 @@ def build(directory=BUILD):
                       kkt, norms, s, center_abs, center_rel, inner_abs, inner_rel, feasibility_floor,
                       old_residual, have_previous_update, call + 1, budget);
         if (norms.v[7] <= complementarity_target) {''',
-        '        const bool track_rows =':
-            '''        const bool grow_original_rows = diagnostic.mode == "grow-violated-rows" && reconstructed.primal > original_target;
-        if (diagnostic.mode == "original-penalty-gate" || grow_original_rows)
-            raise_penalties = have_previous_update && m > 0 && worst > 0 &&
-                (!primal_feasible || reconstructed.primal > original_target);
-        const bool track_rows =''',
-        '''                if (active[i] && magnitude > threshold * absolute(old_residual[i]))
-                    sigma[i] = increased_penalty(before, magnitude, worst, growth, cap, uniform);''':
-            '''                if (active[i] && magnitude > threshold * absolute(old_residual[i])) {
-                    double increase = uniform ? growth : maximum(1, growth * magnitude / worst);
-                    if (grow_original_rows) {
-                        double distance = (ax[i] - b[i]) / row_scale[i];
-                        double violation = i < eq ? absolute(distance) : maximum(0, -distance);
-                        if (violation > original_target) increase = growth;
-                    }
-                    sigma[i] = minimum(cap, before * increase);
-                }''',
+        '    auto propose = [=] PD_HD(int i) {':
+            '''    const char* mode = std::getenv("PDNQP_OUTER_PROBE_MODE");
+    const bool grow_original_rows = mode && std::string(mode) == "grow-violated-rows" &&
+                                    error.infeasible;
+    if ((mode && std::string(mode) == "original-penalty-gate") || grow_original_rows)
+        raise_penalties = update > 1 && m > 0 && worst > 0 &&
+            (!primal_feasible || error.infeasible);
+    auto propose = [=] PD_HD(int i) {''',
+        '            const auto proposal = propose(i);':
+            '''            auto proposal = propose(i);
+            if (grow_original_rows && raise_penalties && proposal.stagnant) {
+                double distance = (ax[i] - b[i]) / row_scale[i];
+                double violation = i < eq ? absolute(distance) : maximum(0, -distance);
+                if (violation > original_target)
+                    proposal.next = minimum(cap, proposal.before * growth);
+            }''',
         '        have_previous_update = true;':
             '        diagnostic.penalty_changes += penalties_changed;\n        have_previous_update = true;',
         '        if (moved_center) {': '        if (moved_center) {\n            ++diagnostic.center_moves;',

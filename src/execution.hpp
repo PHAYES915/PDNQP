@@ -2,6 +2,7 @@
 #include "pdnqp/solver.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cfloat>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -24,7 +25,7 @@ PD_HD inline double minimum(double a, double b) {
     return a > b ? b : a;
 }
 PD_HD inline bool finite(double x) {
-    return x >= -1.7976931348623157e308 && x <= 1.7976931348623157e308;
+    return x >= -DBL_MAX && x <= DBL_MAX;
 }
 PD_HD inline double clip(double x, double lower, double upper) {
     return minimum(maximum(x, lower), upper);
@@ -54,6 +55,13 @@ struct Csr {
     const int *offsets, *indices;
     double* values;
     void* plan = nullptr; // cuSPARSE descriptors and persistent SpMV workspace.
+
+    // CPU, short-row CUDA and fused dual updates must accumulate in CSR order.
+    PD_HD double dot(int i, const double* x) const {
+        double sum = 0;
+        for (int k = offsets[i]; k < offsets[i + 1]; ++k) sum += values[k] * x[indices[k]];
+        return sum;
+    }
 };
 using Graph = std::function<void()>;
 
@@ -61,28 +69,20 @@ struct Cpu {
     void* allocate(std::size_t bytes) { return ::operator new(bytes); }
     void release(void* p) { ::operator delete(p); }
     void upload(void* to, const void* from, std::size_t bytes) {
-        if (bytes)
-            std::memcpy(to, from, bytes);
+        if (bytes) std::memcpy(to, from, bytes);
     }
     void download(void* to, const void* from, std::size_t bytes) { upload(to, from, bytes); }
     void attach(Csr&, const SparseMatrix&, bool, bool) {}
     template <class F> void each(int size, F f) {
-        for (int i = 0; i < size; ++i)
-            f(i);
+        for (int i = 0; i < size; ++i) f(i);
     }
     template <class R, class F> void reduce(int n, R* result, F f) {
         R value{};
-        for (int i = 0; i < n; ++i)
-            value.merge(f(i));
+        for (int i = 0; i < n; ++i) value.merge(f(i));
         *result = value;
     }
     void multiply(Csr matrix, const double* x, double* y) {
-        for (int i = 0; i < matrix.rows; ++i) {
-            double sum = 0;
-            for (int k = matrix.offsets[i]; k < matrix.offsets[i + 1]; ++k)
-                sum += matrix.values[k] * x[matrix.indices[k]];
-            y[i] = sum;
-        }
+        for (int i = 0; i < matrix.rows; ++i) y[i] = matrix.dot(i, x);
     }
     Graph capture(Graph sequence) { return sequence; }
 };
@@ -93,8 +93,7 @@ constexpr int threads = 256, max_blocks = 1024;
 constexpr int max_reduction_width = 12;
 void check(cudaError_t code);
 template <class F> __global__ void map_kernel(int n, F f) {
-    for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-        f(int(i));
+    for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) f(int(i));
 }
 template <class F> __global__ void map_warps(int n, F f) {
     int lane = threadIdx.x % 32;
@@ -105,8 +104,7 @@ template <class F> __global__ void map_warps(int n, F f) {
 template <class R> __device__ R warp_reduce(R value) {
     for (int step = 16; step; step /= 2) {
         R other;
-        for (int j = 0; j < R::width; ++j)
-            other.v[j] = __shfl_down_sync(0xffffffffu, value.v[j], step);
+        for (int j = 0; j < R::width; ++j) other.v[j] = __shfl_down_sync(0xffffffffu, value.v[j], step);
         value.merge(other);
     }
     return value;
@@ -117,14 +115,12 @@ template <class R, class F> __global__ void reduce_kernel(int n, R* output, F f)
     for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
         value.merge(f(int(i)));
     value = warp_reduce(value);
-    if ((threadIdx.x & 31) == 0)
-        warps[threadIdx.x / 32] = value;
+    if ((threadIdx.x & 31) == 0) warps[threadIdx.x / 32] = value;
     __syncthreads();
     if (threadIdx.x < 32) {
         value = threadIdx.x < threads / 32 ? warps[threadIdx.x] : R{};
         value = warp_reduce(value);
-        if (threadIdx.x == 0)
-            output[blockIdx.x] = value;
+        if (threadIdx.x == 0) output[blockIdx.x] = value;
     }
 }
 inline int blocks(int n) {
@@ -144,11 +140,8 @@ class Cuda {
     void attach(Csr&, const SparseMatrix&, bool preprocess, bool allow_short_rows);
     void multiply(Csr, const double*, double*);
     template <class Consume> void multiply_short_rows(Csr a, const double* x, double* y, Consume consume) {
-        // Keep the accumulation identical in the standalone and fused paths.
         each(a.rows, [=] __device__(int row) {
-            double sum = 0;
-            for (int k = a.offsets[row]; k < a.offsets[row + 1]; ++k)
-                sum += a.values[k] * x[a.indices[k]];
+            const double sum = a.dot(row, x);
             y[row] = sum;
             consume(row, sum);
         });
@@ -185,16 +178,25 @@ class Cuda {
 };
 #endif
 
+// A serial row has one contributor. Only long CUDA rows span a whole warp.
+template <int N> PD_HD Sums<N> row_sum(int stride, Sums<N> partial) {
+#ifdef __CUDA_ARCH__
+    if (stride == 32) return gpu::warp_reduce(partial);
+#else
+    (void)stride;
+#endif
+    return partial;
+}
+
 // Addresses stay fixed for the lifetime of a solve, including graph replays.
 template <class B> class Arena {
   public:
     explicit Arena(B& device) : device(device) {}
     ~Arena() {
-        for (auto p : allocations)
-            device.release(p);
+        for (auto p : allocations) device.release(p);
     }
     Arena(const Arena&) = delete;
-    template <class T = double> T* make(std::size_t count) {
+    template <class T = double> T* make(std::size_t count = 1) {
         void* p = device.allocate(std::max<std::size_t>(1, count) * sizeof(T));
         try {
             allocations.push_back(p);

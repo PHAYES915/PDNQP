@@ -687,12 +687,30 @@ void test_policy_replay(Backend backend) {
     }
 }
 
+// Keep the small window fixtures independent of benchmark policy defaults.
+RecoveryWindow test_window(int updates, double dual = 0, int pass = 0, int pass_window = 0) {
+    Settings s;
+    s.penalty_stall_window = updates;
+    s.penalty_stall_passes = pass_window;
+    s.stalled_row_growth = 2;
+    s.penalty_stall_fraction = 0.75;
+    s.penalty_balance_limit = 10;
+    return RecoveryWindow(s, dual, 0, pass);
+}
+
 void test_row_windows() {
+    check(RowViolation(4, 2, true).ratio(-1, 2, 0.25) == 1 &&
+              RowViolation(4, 2, false).ratio(-1, 2, 0.25) == 2 &&
+              RowViolation(4, 2, false).ratio(-0.125, 2, 0.25) == 0.5,
+          "distinguish feasibility, normalized slack and a small multiplier");
     RowProgress row, second;
     auto observe = [&](RowProgress& r, double penalty, double distance, bool batch, int pass,
                        double dual = 0, int window = 2, int pass_window = 0) {
-        return r.floor(penalty, 2, distance, distance, 0, -1, false, 1, 0.01, dual, 10,
-                       window, 0.75, true, pass, pass_window, nullptr, batch, 10);
+        auto rule = test_window(window, dual, pass, pass_window);
+        rule.cap = 10;
+        rule.batch_due = batch;
+        const RowViolation v(distance, 0, false);
+        return r.observe(rule, penalty, v.ratio(-1, 1, 0.01), v.excess, true).floor;
     };
     for (double initial : {6., 10.}) {
         row = {};
@@ -953,8 +971,7 @@ void test_update_guards(Backend backend) {
 void test_audit_updates(Backend backend) {
     RowProgress history;
     auto observe = [&](bool eligible, int pass, int window = 2, int pass_window = 0) {
-        return history.floor(3, 2, 5, 5, 0, -1, true, 1, 0.01, 0, 10, window, 0.75,
-                             eligible, pass, pass_window);
+        return history.observe(test_window(window, 0, pass, pass_window), 3, 5, false, eligible).floor;
     };
     check(observe(true, 0) == 3 && observe(false, 1) == 3 && observe(false, 2) == 3 &&
               observe(true, 3) == 6 && observe(true, 4) == 3, "an ineligible update retains mature row history");
@@ -1029,7 +1046,7 @@ void test_audit_updates(Backend backend) {
 void test_joint_updates(Backend backend) {
     RowProgress history;
     auto observe = [&](double sigma, double violation, double dual = 0) {
-        return history.floor(sigma, 2, violation, violation, 0, -1, true, 1, 0.01, dual, 10, 2, 0.75);
+        return history.observe(test_window(2, dual), sigma, violation, false, true).floor;
     };
     check(observe(2, 4) == 2 && observe(2.5, 4) == 2.5 && observe(3, 4) == 4,
           "row growth credits partial increases within the window");

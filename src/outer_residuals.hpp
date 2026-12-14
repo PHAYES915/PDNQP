@@ -58,8 +58,7 @@ struct OriginalCoordinates {
         if (i < point.variables) {
             double x = column[i] * point.x[i];
             double qx = point.qx[i] * inverse_gradient[i];
-            if (fixed_gradient)
-                qx += fixed_gradient[i];
+            if (fixed_gradient) qx += fixed_gradient[i];
             double atl = point.atl[i] * inverse_gradient[i];
             primal = maximum(primal, maximum(lower[i] - x, x - upper[i]));
             dual = absolute(x - clip(x - qx - c[i] - atl, lower[i], upper[i]));
@@ -81,8 +80,10 @@ struct OuterAndOriginalResiduals {
         // Scaling can hide either original slack or multiplier magnitude.
         if (coordinates.cost_scale_for_complementarity > 0 && i >= point.equalities && i < point.rows) {
             double ax = coordinates.row_image(point.ax[i], i);
-            double slack = (ax - coordinates.b[i]) / maximum(1, maximum(absolute(ax), absolute(coordinates.b[i])));
-            double lambda = (point.lambda[i] / coordinates.inverse_row[i]) / coordinates.cost_scale_for_complementarity;
+            double slack =
+                (ax - coordinates.b[i]) / maximum(1, maximum(absolute(ax), absolute(coordinates.b[i])));
+            double lambda =
+                (point.lambda[i] / coordinates.inverse_row[i]) / coordinates.cost_scale_for_complementarity;
             scaled.v[7] = maximum(coordinates.original_only ? 0 : scaled.v[7], minimum(-lambda, slack));
         }
         return {{scaled.v[0], scaled.v[1], scaled.v[2], scaled.v[3], scaled.v[4], scaled.v[5], scaled.v[6],

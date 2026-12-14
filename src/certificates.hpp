@@ -21,15 +21,14 @@ template <class B> struct Certificates {
                  const double* upper, double scale, int affine_steps)
         : d(mem.device), n(Q.rows), m(A.rows), eq(p.equalities), Q(Q), A(A), At(At), column(column), row(row),
           c(c), b(b), lower(lower), upper(upper), objective_scale(scale), dx(mem.make(n)), dl(mem.make(m)),
-          adx(mem.make(m)), qdx(mem.make(n)), atdl(mem.make(n)), maxima(mem.template make<Maxima<3>>(1)),
-          sums(mem.template make<Sums<4>>(1)), affine_budget(eq == m ? affine_steps : 0) {
+          adx(mem.make(m)), qdx(mem.make(n)), atdl(mem.make(n)), maxima(mem.template make<Maxima<3>>()),
+          sums(mem.template make<Sums<4>>()), affine_budget(eq == m ? affine_steps : 0) {
         // With only equalities and fixed/free variables, the left null space
         // of the free columns is the entire space of candidate Farkas normals.
         // Permit one longer projection for an ill-conditioned affine system.
         for (int i = 0; i < n && affine_budget; ++i) {
             bool free = !finite(p.lower[i]) && !finite(p.upper[i]);
-            if (!free && p.lower[i] != p.upper[i])
-                affine_budget = 0;
+            if (!free && p.lower[i] != p.upper[i]) affine_budget = 0;
         }
     }
 
@@ -46,14 +45,12 @@ template <class B> struct Certificates {
             return Sums<4>{{square(direction[i]), 0, 0, 0}};
         });
         double g2 = read_scalar(d, sums).v[0], initial = g2;
-        if (!(g2 > 0) || !finite(g2))
-            return false;
+        if (!(g2 > 0) || !finite(g2)) return false;
         for (int k = 0; k < iterations; ++k) {
             d.multiply(A, direction, image);
             d.reduce(m, sums, [=] PD_HD(int i) { return Sums<4>{{square(image[i]), 0, 0, 0}}; });
             double image_sq = read_scalar(d, sums).v[0];
-            if (!(image_sq > 0) || !finite(image_sq))
-                break;
+            if (!(image_sq > 0) || !finite(image_sq)) break;
             double alpha = g2 / image_sq;
             d.each(m, [=] PD_HD(int i) { candidate[i] -= alpha * image[i]; });
             d.multiply(At, candidate, normal);
@@ -62,10 +59,8 @@ template <class B> struct Certificates {
                 return Sums<4>{{square(grad), 0, 0, 0}};
             });
             double next = read_scalar(d, sums).v[0];
-            if (!finite(next))
-                return false;
-            if (next <= initial * 1e-24)
-                break;
+            if (!finite(next)) return false;
+            if (next <= initial * 1e-24) break;
             double beta = next / g2;
             d.each(n, [=] PD_HD(int i) {
                 double grad = !finite(lo[i]) && !finite(hi[i]) ? normal[i] : 0;
@@ -78,29 +73,24 @@ template <class B> struct Certificates {
             double y = i < rows ? candidate[i] * E[i] / scale : 0, violation = 0;
             if (i < cols) {
                 double a = normal[i] / (scale * D[i]);
-                if (!finite(lo[i]))
-                    violation = maximum(violation, a);
-                if (!finite(hi[i]))
-                    violation = maximum(violation, -a);
+                if (!finite(lo[i])) violation = maximum(violation, a);
+                if (!finite(hi[i])) violation = maximum(violation, -a);
             }
             return Maxima<3>{{absolute(y), i >= equalities ? maximum(violation, y) : violation, 0}};
         });
         auto norms = read_scalar(d, maxima);
         double length = norms.v[0];
-        if (!(length > 0) || !finite(length) || norms.v[1] > tol * length)
-            return false;
+        if (!(length > 0) || !finite(length) || norms.v[1] > tol * length) return false;
         d.reduce(std::max(n, m), sums, [=] PD_HD(int i) {
             double value = i < rows ? -rhs[i] * candidate[i] / scale : 0;
             if (i < cols) {
                 double bound = normal[i] > 0 ? lo[i] : hi[i];
-                if (finite(bound))
-                    value += normal[i] * bound / scale;
+                if (finite(bound)) value += normal[i] * bound / scale;
             }
             return Sums<4>{{value, 0, 0, 0}};
         });
         double separation = read_scalar(d, sums).v[0];
-        if (!finite(separation) || separation <= tol * length)
-            return false;
+        if (!finite(separation) || separation <= tol * length) return false;
         d.each(m, [=] PD_HD(int i) { candidate[i] = candidate[i] * E[i] / (scale * length); });
         return true;
     }
@@ -119,33 +109,27 @@ template <class B> struct Certificates {
         });
         auto sizes = read_scalar(d, maxima);
         double sn = sizes.v[0], ln = sizes.v[1];
-        if ((!finite(sn) || !finite(ln)) || (sn == 0 && ln == 0))
-            return {};
+        if ((!finite(sn) || !finite(ln)) || (sn == 0 && ln == 0)) return {};
         auto ad = adx, qd = qdx, at = atdl;
         auto cost = c, rhs = b, lo = lower, hi = upper;
         if (sn) {
             d.multiply(A, step, ad);
             d.multiply(Q, step, qd);
         }
-        if (ln)
-            d.multiply(At, dual, at);
+        if (ln) d.multiply(At, dual, at);
         d.reduce(std::max(n, m), maxima, [=] PD_HD(int i) {
             double recession = 0, polar = 0, hessian = 0;
             if (i < cols) {
                 if (sn) {
                     double v = step[i] * D[i] / sn;
-                    if (finite(lo[i]))
-                        recession = maximum(recession, -v);
-                    if (finite(hi[i]))
-                        recession = maximum(recession, v);
+                    if (finite(lo[i])) recession = maximum(recession, -v);
+                    if (finite(hi[i])) recession = maximum(recession, v);
                     hessian = absolute(qd[i] / (scale * D[i]) / sn);
                 }
                 if (ln) {
                     double a = at[i] / (scale * D[i]) / ln;
-                    if (!finite(lo[i]))
-                        polar = maximum(polar, a);
-                    if (!finite(hi[i]))
-                        polar = maximum(polar, -a);
+                    if (!finite(lo[i])) polar = maximum(polar, a);
+                    if (!finite(hi[i])) polar = maximum(polar, -a);
                 }
             }
             if (i < rows) {
@@ -153,26 +137,22 @@ template <class B> struct Certificates {
                     double v = ad[i] / E[i] / sn;
                     recession = maximum(recession, i < equalities ? absolute(v) : -v);
                 }
-                if (ln && i >= equalities)
-                    polar = maximum(polar, dual[i] * E[i] / scale / ln);
+                if (ln && i >= equalities) polar = maximum(polar, dual[i] * E[i] / scale / ln);
             }
             return Maxima<3>{{recession, polar, hessian}};
         });
         auto v = read_scalar(d, maxima);
         bool try_primal = ln > 0 && v.v[1] <= tol, try_dual = sn > 0 && v.v[0] <= tol;
         bool screen_primal = try_primal || (ln > 0 && polish_steps > 0);
-        if (!screen_primal && !try_dual)
-            return {};
+        if (!screen_primal && !try_dual) return {};
         d.reduce(std::max(n, m), sums, [=] PD_HD(int i) {
             double separation = 0, curvature = 0, linear = 0, norm_sq = 0;
             if (screen_primal) {
-                if (i < rows)
-                    separation -= (rhs[i] / E[i]) * (dual[i] * E[i] / scale / ln);
+                if (i < rows) separation -= (rhs[i] / E[i]) * (dual[i] * E[i] / scale / ln);
                 if (i < cols) {
                     double a = at[i] / (scale * D[i]) / ln;
                     double bound = a > 0 ? lo[i] : hi[i];
-                    if (finite(bound))
-                        separation += a * (bound * D[i]);
+                    if (finite(bound)) separation += a * (bound * D[i]);
                 }
             }
             if (try_dual && i < cols) {
@@ -196,8 +176,7 @@ template <class B> struct Certificates {
         if (polish_steps && ln > 0 && finite(s.v[0]) && s.v[0] > tol) {
             int steps = std::max(polish_steps, affine_budget);
             affine_budget = 0;
-            if (polish_primal(tol, steps))
-                return Status::primal_infeasible;
+            if (polish_primal(tol, steps)) return Status::primal_infeasible;
         }
         return {};
     }

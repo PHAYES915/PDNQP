@@ -13,6 +13,17 @@ The screen uses a 1,500-pass cap for each of 107 models at standard and high acc
 
 Both comparisons also use the original work limits from the eight standard core cases and seven extended high-accuracy cases. The 15 longer runs produced 682 trace samples, 4,642 row boosts, 53 multiplier fitting attempts, 1,706 Anderson steps and two feasibility restoration attempts per comparison. All eight standard cases and five high-accuracy cases passed independent verification. High-accuracy QPNBLEND and QPNBOEI2 exhausted 450,000 passes in both builds. The CSV separates numerical equality (`outcome`) from the independent long-run acceptance test (`verified`).
 
+## Refactor check against `938094f`
+
+The cleanup used the previous candidate binary as the baseline. The solver sources at `938094f` and `18df80a` are identical. All 657 CPU pairs matched, including solution bytes, non-timing metrics and 2,144 trace samples. The 15 longer runs reached the same 13 verified outcomes and the same two high-accuracy work limits. Both default exports were byte-identical. All 6,848 model, accuracy and policy combinations passed the separate no-solve check.
+
+To reproduce the check, include `938094f` in the build loop below and use it as the baseline in the command with `--legacy`. After sorting by suite, profile, problem and arm, every column matches [comparison.csv](comparison.csv) except the two executable hashes. The measured binaries had these SHA-256 digests.
+
+| Binary | SHA-256 |
+| --- | --- |
+| Before | `3d8ff87160fc061529eeec0f0270d019f3d9fd12e5bfb21fa58a1436bf075695` |
+| After | `bd0731eb2b30f61ca9c142ef6e47d254b2e96fa1ef7204c760127a3cea5f2746` |
+
 ## Run locally
 
 Use the same compiler and optimization settings for all three builds. From the project root with the Git history, the CUTEst exports, NumPy and SciPy available, these commands build the two published snapshots in separate directories. The example uses a POSIX shell and a single-configuration CMake generator.

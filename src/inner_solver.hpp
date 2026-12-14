@@ -1,31 +1,9 @@
 #pragma once
 #include "execution.hpp"
 #include "scaling.hpp"
-#include <chrono>
-#include <optional>
+#include "budget.hpp"
 
 namespace pdnqp {
-using Clock = std::chrono::steady_clock;
-struct Budget {
-    Clock::time_point start;
-    double seconds, pass_limit;
-    std::int64_t passes = 0, accepted = 0, rejected = 0;
-    // Only the immutable full problem of this solve is eligible for reuse.
-    const Problem* full = nullptr;
-    std::optional<SparseMatrix> audit_at{};
-    std::int64_t transposes = 0;
-    const Problem* cached_model = nullptr;
-    const SparseMatrix& audit_transpose(const Problem& p) {
-        if (!audit_at || full != &p || cached_model != &p) {
-            audit_at = p.A.transpose();
-            cached_model = &p;
-            ++transposes;
-        }
-        return *audit_at;
-    }
-    bool expired() const { return std::chrono::duration<double>(Clock::now() - start).count() >= seconds; }
-};
-
 // An inner iterate and its three sparse products share the same lifetime.
 // Averaging these products alongside w and y avoids repeating sparse multiplies.
 struct Point {
@@ -68,7 +46,7 @@ template <class Backend> class InnerSolver {
     void check_points(bool allow_restart);
     void restart(Point);
     void set_point(Point from, Point to);
-    void materialize(const double* sigma);
+    template <bool write> void scale_rows(const double* sigma);
     template <class F> void for_scaling_rows(F operation, bool parallel = true, int count = -1);
     Backend& device;
     Settings settings;

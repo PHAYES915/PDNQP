@@ -11,14 +11,12 @@
 namespace pdnqp {
 namespace {
 void require(bool ok, const char* why) {
-    if (!ok)
-        throw std::invalid_argument(why);
+    if (!ok) throw std::invalid_argument(why);
 }
 
 double number(std::istream& input) {
     std::string token;
-    if (!(input >> token))
-        throw std::runtime_error("truncated problem file");
+    if (!(input >> token)) throw std::runtime_error("truncated problem file");
     std::size_t used;
     double value = std::stod(token, &used);
     require(used == token.size() && !std::isnan(value), "invalid numeric field");
@@ -26,12 +24,20 @@ double number(std::istream& input) {
 }
 Vector read_vector(std::istream& input, int size) {
     Vector result(size);
-    for (double& value : result)
-        value = number(input);
+    for (double& value : result) value = number(input);
     return result;
 }
 bool all_finite(const Vector& v) {
     return std::all_of(v.begin(), v.end(), [](double x) { return std::isfinite(x); });
+}
+
+// Shared by the legacy selective_tuning switch and the audited policies.
+bool mostly_fixed_equalities(const Problem& p) {
+    const int n = p.Q.rows;
+    if (n < 5000 || !p.equalities || p.equalities != p.A.rows) return false;
+    int fixed = 0;
+    for (int i = 0; i < n; ++i) fixed += p.lower[i] == p.upper[i];
+    return fixed >= n / 2 + n % 2 && fixed < n;
 }
 } // namespace
 
@@ -46,8 +52,7 @@ SparseMatrix SparseMatrix::from_entries(int m, int n, std::vector<Entry> entries
         while (k < entries.size() && entries[k].row == e.row && entries[k].column == e.column)
             e.value += entries[k++].value;
         require(std::isfinite(e.value), "nonfinite matrix entry");
-        if (e.value == 0)
-            continue;
+        if (e.value == 0) continue;
         ++out.offsets[e.row + 1];
         out.indices.push_back(e.column);
         out.values.push_back(e.value);
@@ -76,8 +81,7 @@ void SparseMatrix::validate() const {
 SparseMatrix SparseMatrix::transpose() const {
     SparseMatrix out{columns, rows, std::vector<int>(std::size_t(columns) + 1),
                      std::vector<int>(indices.size()), Vector(values.size())};
-    for (int col : indices)
-        ++out.offsets[col + 1];
+    for (int col : indices) ++out.offsets[col + 1];
     std::partial_sum(out.offsets.begin(), out.offsets.end(), out.offsets.begin());
     auto next = out.offsets;
     for (int row = 0; row < rows; ++row)
@@ -92,8 +96,7 @@ Vector SparseMatrix::multiply(const Vector& x) const {
     require(x.size() == std::size_t(columns), "matrix-vector size mismatch");
     Vector y(rows);
     for (int i = 0; i < rows; ++i)
-        for (int k = offsets[i]; k < offsets[i + 1]; ++k)
-            y[i] += values[k] * x[indices[k]];
+        for (int k = offsets[i]; k < offsets[i + 1]; ++k) y[i] += values[k] * x[indices[k]];
     return y;
 }
 
@@ -116,8 +119,7 @@ void Problem::validate() const {
     for (int row = 0; row < n; ++row) {
         for (int k = next_lower[row]; k < Q.offsets[row + 1]; ++k) {
             int col = Q.indices[k];
-            if (col == row)
-                continue;
+            if (col == row) continue;
             require(col > row, "Q must be fully symmetric");
             int& lower_entry = next_lower[col];
             require(lower_entry < Q.offsets[col + 1] && Q.indices[lower_entry] == row &&
@@ -150,24 +152,25 @@ void Settings::validate() const {
     require(equality_face_polish_steps >= 0, "equality_face_polish_steps must be nonnegative");
     require(equality_dual_projection_sweeps >= 0, "equality_dual_projection_sweeps must be nonnegative");
     require(penalty_stall_window > 0, "penalty_stall_window must be positive");
-    for (int flag : {warp_mass, equality_growth_hold, scaled_primal_mass, consistent_dual_start, persist_primal_weight,
-                     tighten_on_center_move,
-                     original_feasibility_guard, original_complementarity, balance_penalty_growth,
-                     stalled_row_batch, stalled_slack_clear, stall_eligibility, active_set_fit})
-        require(flag == 0 || flag == 1, "experimental switches must be 0 or 1");
+    for (const auto& f : options::integers)
+        if (f.toggle && ((*this).*f.member < 0 || (*this).*f.member > 1))
+            throw std::invalid_argument(std::string(f.name) + " must be 0 or 1");
+    require(!fuse_short_row_dual || short_row_spmv, "fuse_short_row_dual requires short_row_spmv");
     require(penalty_stall_passes >= 0 && min_weight_epoch >= 0 && multiplier_fit_stall_checks >= 0 &&
-                feasibility_polish_sweeps >= 0, "negative observation or polish limit");
+                feasibility_polish_sweeps >= 0,
+            "negative observation or polish limit");
     require(step_recovery >= 0 && step_recovery <= 1 && positive(multiplier_fit_ratio),
             "invalid step recovery or multiplier fit ratio");
-    require(stalled_row_growth || !(stalled_slack_clear || stalled_row_batch || penalty_stall_passes || stall_eligibility),
+    require(stalled_row_growth ||
+                !(stalled_slack_clear || stalled_row_batch || penalty_stall_passes || stall_eligibility),
             "stall controls require stalled_row_growth");
     require(stalled_row_growth == 0 || (std::isfinite(stalled_row_growth) && stalled_row_growth > 1),
             "stalled_row_growth must be zero or a finite number above one");
     require(positive(step_expansion_cap) && step_expansion_cap >= 1 &&
                 (anderson_residual_limit == 0 || positive(anderson_residual_limit)),
             "invalid step expansion or Anderson residual limit");
-    require(restoration_refit_sweeps >= 0 && (!(equality_growth_hold || restoration_refit_sweeps) ||
-                                              feasibility_polish_sweeps),
+    require(restoration_refit_sweeps >= 0 &&
+                (!(equality_growth_hold || restoration_refit_sweeps) || feasibility_polish_sweeps),
             "the equality growth guard and refitting require equality restoration");
     require(penalty_decrease_budget >= 0 && (!penalty_decrease_budget || stalled_row_growth),
             "penalty decreases require stalled row growth");
@@ -177,10 +180,6 @@ void Settings::validate() const {
     require(!adaptive_penalties || !stalled_row_growth, "choose one row recovery policy");
     require(multiplier_fit_sweeps >= 0 && outer_trace_interval >= 0,
             "multiplier_fit_sweeps and outer_trace_interval must be nonnegative");
-    require(adaptive_penalties == 0 || adaptive_penalties == 1, "adaptive_penalties must be 0 or 1");
-    require(uniform_penalty_growth == 0 || uniform_penalty_growth == 1, "uniform_penalty_growth must be 0 or 1");
-    require(curvature_objective_scaling == 0 || curvature_objective_scaling == 1,
-            "curvature_objective_scaling must be 0 or 1");
     require(positive(penalty_stall_fraction) && penalty_stall_fraction < 1,
             "penalty_stall_fraction must be between zero and one, exclusively");
     require(penalty_start_concentration >= 0 && penalty_start_concentration <= 1,
@@ -190,46 +189,113 @@ void Settings::validate() const {
             "penalty_shift_ratio must be finite and nonnegative");
     require(std::isfinite(row_penalty_shift_ratio) && row_penalty_shift_ratio >= 0,
             "row_penalty_shift_ratio must be finite and nonnegative");
-    require(penalty_metric_anderson == 0 || penalty_metric_anderson == 1,
-            "penalty_metric_anderson must be 0 or 1");
-    require((eliminate_fixed_variables == 0 || eliminate_fixed_variables == 1) &&
-                (scale_initial_penalty_by_rows == 0 || scale_initial_penalty_by_rows == 1) &&
-                (short_row_spmv == 0 || short_row_spmv == 1) &&
-                (fuse_short_row_dual == 0 || (fuse_short_row_dual == 1 && short_row_spmv)) &&
-                (center_tolerance_floor == 0 || center_tolerance_floor == 1) &&
-                (original_coordinate_stop == 0 || original_coordinate_stop == 1) &&
-                (repair_slack_multipliers == 0 || repair_slack_multipliers == 1) &&
-                (certified_proximal_shift == 0 || certified_proximal_shift == 1) &&
-                (original_equality_audit == 0 || original_equality_audit == 1) &&
-                (selective_tuning == 0 || selective_tuning == 1),
-            "experimental switches must be 0 or 1");
     require(unit(step_safety) && weight_smoothing >= 0 && weight_smoothing <= 1 && positive(penalty_growth) &&
                 penalty_growth > 1 && positive(penalty_cap) && positive(step_shrink) && step_shrink < 1 &&
                 positive(initial_weight),
             "invalid step parameters");
     require(rejection_limit > 0 && check_interval > 0 && lanczos_steps > 0 && certificate_polish_steps >= 0 &&
                 certificate_affine_polish_steps >= 0 && equality_dual_polish_steps >= 0 &&
-                inner_floor_ratio >= 0 && inner_floor_ratio <= 1 &&
-                feasibility_forcing_fraction >= 0 && feasibility_forcing_fraction <= 1 &&
-                unit(restart_sufficient) && restart_sufficient <= restart_necessary &&
-                unit(restart_necessary) && unit(restart_fraction) && positive(certificate_tol) &&
-                positive(anderson_ridge) && positive(anderson_max_gain),
+                inner_floor_ratio >= 0 && inner_floor_ratio <= 1 && feasibility_forcing_fraction >= 0 &&
+                feasibility_forcing_fraction <= 1 && unit(restart_sufficient) &&
+                restart_sufficient <= restart_necessary && unit(restart_necessary) &&
+                unit(restart_fraction) && positive(certificate_tol) && positive(anderson_ridge) &&
+                positive(anderson_max_gain),
             "invalid numerical safeguards");
     require(0 <= stop_check_interval && stop_check_interval <= check_interval,
             "stop_check_interval must be between zero and check_interval");
 }
 
-bool Residuals::passes(double absolute, double relative) const {
+Settings Settings::resolved(const Problem& p) const {
+    validate();
+    Settings settings = *this;
+    const Settings defaults;
+    const int rows = p.A.rows;
+    const bool equality = rows && p.equalities == rows;
+    const bool mostly_equality = rows && 20LL * p.equalities >= 19LL * rows;
+    const bool inequalities = p.equalities < rows;
+    const bool mixed = p.equalities > 0 && inequalities;
+    const bool dense = mixed && p.A.values.size() > 32ULL * rows;
+    const bool sparse = mixed && !dense;
+    const bool high = std::max(abs_tol, rel_tol) <= 1e-6;
+    const bool legacy = selective_tuning && abs_tol >= defaults.abs_tol && rel_tol >= defaults.rel_tol;
+    const bool fixed =
+        (legacy || scaling_policy == Policy::automatic || polish_policy == Policy::automatic) &&
+        mostly_fixed_equalities(p);
+
+    if (scaling_policy == Policy::automatic) settings.curvature_objective_scaling = mostly_equality;
+    if (fixed && scaling_policy == Policy::automatic) {
+        settings.eliminate_fixed_variables = 1;
+        settings.scale_initial_penalty_by_rows = 1;
+        settings.sigma_init = high ? 180 : 60;
+        settings.check_interval = 24;
+    } else if (fixed && legacy) {
+        // Preserve the original selective_tuning contract for archived manual runs.
+        settings.eliminate_fixed_variables = 1;
+        settings.scale_initial_penalty_by_rows = 1;
+        if (sigma_init == defaults.sigma_init) settings.sigma_init = 60;
+        if (check_interval == defaults.check_interval && stop_check_interval <= 24)
+            settings.check_interval = 24;
+    }
+    if (penalty_policy == Policy::automatic && rows) {
+        settings.row_penalty_shift_ratio = 1;
+        settings.stalled_row_growth = 2;
+        settings.stall_eligibility = 1;
+        settings.original_feasibility_guard = 1;
+        settings.penalty_stall_window = sparse ? 32 : 16;
+        settings.uniform_penalty_growth = dense || mostly_equality;
+        settings.penalty_growth = dense ? 2 : defaults.penalty_growth;
+        settings.stalled_slack_clear = dense;
+    }
+    if (inner_policy == Policy::automatic) {
+        settings.stop_check_interval = std::min(8, settings.check_interval);
+        settings.step_recovery = dense ? 0.05 : sparse ? 0.01 : 0;
+        settings.inner_tolerance_update_interval = dense ? 3 : 1;
+        settings.consistent_dual_start = sparse;
+        settings.tighten_on_center_move = sparse;
+        settings.feasibility_forcing_fraction = sparse ? 0.05 : 0;
+    }
+    if (convergence_policy == Policy::automatic) {
+        settings.center_tolerance_floor = 1;
+        settings.original_coordinate_stop = 1;
+        settings.original_complementarity = inequalities;
+    }
+    if (polish_policy == Policy::automatic) {
+        settings.equality_dual_polish_steps = high ? 30 : 0;
+        settings.equality_face_polish_steps = mostly_equality && !fixed ? 300 : 0;
+        settings.equality_dual_projection_sweeps = fixed ? 8192 : 0;
+        settings.feasibility_polish_sweeps = equality ? 8192 : 0;
+        settings.multiplier_fit_sweeps = sparse ? 256 : 32;
+        settings.multiplier_fit_stall_checks = dense ? 2 : 0;
+        settings.repair_slack_multipliers = inequalities;
+        settings.active_set_fit = inequalities;
+    }
+
+    // The expanded settings are a manual configuration for exact replay.
+    static_cast<SolverPolicies&>(settings) = {};
+    if (settings.original_feasibility_guard || settings.balance_penalty_growth ||
+        settings.original_complementarity || settings.polish_pass_fraction ||
+        settings.feasibility_polish_sweeps || settings.curvature_objective_scaling ||
+        settings.multiplier_fit_sweeps || settings.stalled_row_growth ||
+        ((settings.equality_face_polish_steps || settings.equality_dual_projection_sweeps) && equality))
+        settings.original_coordinate_stop = 1;
+    settings.validate();
+    return settings;
+}
+
+bool Residuals::finite() const {
     return std::isfinite(primal) && std::isfinite(stationarity) && std::isfinite(primal_scale) &&
-           std::isfinite(dual_scale) && primal <= absolute + relative * primal_scale &&
+           std::isfinite(dual_scale);
+}
+bool Residuals::passes(double absolute, double relative) const {
+    return finite() && primal <= absolute + relative * primal_scale &&
            stationarity <= absolute + relative * dual_scale;
 }
 Residuals evaluate(const Problem& p, const Vector& x, const Vector& lambda) {
     auto ax = p.A.multiply(x), qx = p.Q.multiply(x), atl = p.A.transpose().multiply(lambda);
     return residuals_from_products(p, x, lambda, ax, qx, atl);
 }
-Residuals residuals_from_products(const Problem& p, const Vector& x, const Vector& lambda,
-                                  const Vector& ax, const Vector& qx, const Vector& atl) {
+Residuals residuals_from_products(const Problem& p, const Vector& x, const Vector& lambda, const Vector& ax,
+                                  const Vector& qx, const Vector& atl) {
     Residuals r;
     if (!all_finite(x) || !all_finite(lambda) || !all_finite(ax) || !all_finite(qx) || !all_finite(atl))
         return {infinity, infinity, 1, 1};
@@ -249,20 +315,13 @@ Residuals residuals_from_products(const Problem& p, const Vector& x, const Vecto
 }
 const char* name(Status status) {
     switch (status) {
-    case Status::stationary:
-        return "stationary";
-    case Status::primal_infeasible:
-        return "primal_infeasible";
-    case Status::dual_infeasible:
-        return "dual_infeasible";
-    case Status::time_limit:
-        return "time_limit";
-    case Status::outer_limit:
-        return "outer_limit";
-    case Status::pass_limit:
-        return "pass_limit";
-    default:
-        return "numerical_error";
+    case Status::stationary: return "stationary";
+    case Status::primal_infeasible: return "primal_infeasible";
+    case Status::dual_infeasible: return "dual_infeasible";
+    case Status::time_limit: return "time_limit";
+    case Status::outer_limit: return "outer_limit";
+    case Status::pass_limit: return "pass_limit";
+    default: return "numerical_error";
     }
 }
 
@@ -285,13 +344,11 @@ Problem read_problem(const std::string& path) {
         entries.reserve(count);
         for (int k = 0; k < count; ++k) {
             int i, j;
-            if (!(f >> i >> j))
-                throw std::runtime_error("truncated matrix");
+            if (!(f >> i >> j)) throw std::runtime_error("truncated matrix");
             double value = number(f);
             require(!triangle || i <= j, "file must store the upper triangle of Q");
             entries.push_back({i, j, value});
-            if (triangle && i != j)
-                entries.push_back({j, i, value});
+            if (triangle && i != j) entries.push_back({j, i, value});
         }
         return SparseMatrix::from_entries(rows, n, std::move(entries));
     };

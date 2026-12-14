@@ -4,8 +4,9 @@ ContinuationIndentWidth: 4
 ColumnLimit: 110
 PointerAlignment: Left
 SortIncludes: Never
-AllowShortIfStatementsOnASingleLine: Never
-AllowShortLoopsOnASingleLine: false
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: true
+AllowShortCaseLabelsOnASingleLine: true
 AllowShortFunctionsOnASingleLine: InlineOnly
 AllowShortLambdasOnASingleLine: Inline
 BreakBeforeBraces: Attach

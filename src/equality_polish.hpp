@@ -9,12 +9,10 @@ struct Budget;
 class MultiplierProgress {
   public:
     bool due(std::int64_t update, double ratio, double limit = 16) {
-        if (!(ratio >= 0 && ratio <= limit) || (update < next && ratio > threshold))
-            return false;
+        if (!(ratio >= 0 && ratio <= limit) || (update < next && ratio > threshold)) return false;
         threshold = ratio > 1 ? 1 + (ratio - 1) / 2 : -1;
         next = update + delay;
-        if (delay < 1073741824)
-            delay *= 2;
+        if (delay < 1073741824) delay *= 2;
         return true;
     }
 
@@ -37,9 +35,8 @@ class EqualityStall {
 class ProjectionProgress {
   public:
     bool due(const Residuals& r, const Settings& s) {
-        const double target = s.abs_tol + s.rel_tol * r.dual_scale;
-        if (!remaining || !(r.stationarity > target && r.stationarity <= next_ratio * target))
-            return false;
+        const double target = s.target(r.dual_scale);
+        if (!remaining || !(r.stationarity > target && r.stationarity <= next_ratio * target)) return false;
         next_ratio = 0.5 * (1 + r.stationarity / target);
         --remaining;
         return true;
@@ -52,20 +49,20 @@ class ProjectionProgress {
 
 // Inspect one original, unscaled iterate. Only commit a multiplier vector that
 // satisfies the full KKT test before the shared time and work limits.
-EqualityAcceptance audit_equality_point(const Problem&, const Vector& x, Vector& lambda,
-                                        const Settings&, Budget&, std::int64_t& iterations);
+EqualityAcceptance audit_equality_point(const Problem&, const Vector& x, Vector& lambda, const Settings&,
+                                        Budget&, std::int64_t& iterations);
 
 // Fit multipliers to an original-coordinate candidate. Only commit a point
 // that satisfies the full original KKT test within the shared budget.
-bool fit_equality_face_multipliers(const Problem&, const Vector& x, Vector& lambda, const Settings&,
-                                   Budget&, std::int64_t& iterations, Residuals& checked);
+bool fit_equality_face_multipliers(const Problem&, const Vector& x, Vector& lambda, const Settings&, Budget&,
+                                   std::int64_t& iterations, Residuals& checked);
 bool try_equality_face_start(const Problem&, const Settings&, Budget&, std::int64_t& iterations,
                              Start& accepted, Residuals& checked);
-bool project_equality_multipliers(const Problem&, const Vector& x, Vector& lambda, const Settings&,
-                                  Budget&, std::int64_t& sweeps, Residuals& checked);
+bool project_equality_multipliers(const Problem&, const Vector& x, Vector& lambda, const Settings&, Budget&,
+                                  std::int64_t& sweeps, Residuals& checked);
 // Project at fixed x on the full problem, constraining inequality signs and slack.
-bool fit_active_multipliers(const Problem&, const Vector& x, Vector& lambda, const Settings&,
-                            Budget&, std::int64_t& sweeps, Residuals& checked, Result* shared = nullptr);
-bool restore_equalities(const Problem&, Start& trial, const Settings&, Budget&,
-                        std::int64_t& sweeps, Residuals& checked, Result* stats = nullptr);
+bool fit_active_multipliers(const Problem&, const Vector& x, Vector& lambda, const Settings&, Budget&,
+                            std::int64_t& sweeps, Residuals& checked, Result* shared = nullptr);
+bool restore_equalities(const Problem&, Start& trial, const Settings&, Budget&, std::int64_t& sweeps,
+                        Residuals& checked, Result* stats = nullptr);
 } // namespace pdnqp

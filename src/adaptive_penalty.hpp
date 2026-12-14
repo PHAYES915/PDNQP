@@ -10,11 +10,9 @@ PD_HD inline double initial_row_penalty(Csr a, int row, const double* lower, con
     double norm_squared = 0;
     for (int k = a.offsets[row]; k < a.offsets[row + 1]; ++k) {
         int j = a.indices[k];
-        if (lower[j] != upper[j])
-            norm_squared += square(a.values[k]);
+        if (lower[j] != upper[j]) norm_squared += square(a.values[k]);
     }
-    if (!(norm_squared > 0) || !finite(norm_squared))
-        return shared;
+    if (!(norm_squared > 0) || !finite(norm_squared)) return shared;
     return maximum(shared, minimum(cap, shift_floor / maximum(1, norm_squared)));
 }
 
@@ -45,15 +43,13 @@ struct PrimalTrend {
     double ratios[4]{};
     int count = 0, next = 0;
     bool improving(double ratio) {
-        if (!std::isfinite(ratio) || ratio < 0)
-            return false;
+        if (!std::isfinite(ratio) || ratio < 0) return false;
         const double previous = ratios[(next + 3) % 4];
         const double oldest = ratios[count == 4 ? next : 0];
         const bool better = count && ratio <= 1.05 * previous && ratio < oldest;
         ratios[next] = ratio;
         next = (next + 1) % 4;
-        if (count < 4)
-            ++count;
+        if (count < 4) ++count;
         return better;
     }
 };
@@ -64,8 +60,8 @@ struct EqualityGrowth {
     double primal = 0, lambda = 0, sigma = 0;
     bool held = false;
     bool sample(double ratio, double multiplier, double penalty) {
-        held = primal > 1 && ratio > 1 && ratio >= 0.9 * primal && lambda > 0 &&
-               multiplier >= 1.5 * lambda && penalty >= 1.5 * sigma;
+        held = primal > 1 && ratio > 1 && ratio >= 0.9 * primal && lambda > 0 && multiplier >= 1.5 * lambda &&
+               penalty >= 1.5 * sigma;
         primal = ratio;
         lambda = multiplier;
         sigma = penalty;
@@ -79,18 +75,45 @@ struct RowDecrease {
     double initial = 0;
     int streak = 0, spent = 0;
     PD_HD double apply(double before, double factor, int limit, int window, bool eligible) {
-        if (!initial)
-            initial = before;
+        if (!initial) initial = before;
         if (!eligible || spent >= limit || before <= initial) {
             streak = 0;
             return before;
         }
-        if (++streak < window)
-            return before;
+        if (++streak < window) return before;
         streak = 0;
         ++spent;
         return maximum(initial, before / factor);
     }
+};
+
+// Equalities and violated inequalities use the primal target. For slack
+// inequalities it is the smaller of slack and multiplier that must vanish.
+struct RowViolation {
+    double distance, scale;
+    bool excess;
+    PD_HD RowViolation(double image, double rhs, bool equality)
+        : distance(image - rhs), scale(maximum(1, maximum(absolute(image), absolute(rhs)))),
+          excess(!equality && distance > 0) {}
+    PD_HD double ratio(double multiplier, double primal, double complementarity) const {
+        return excess ? minimum(-multiplier, distance / scale) / complementarity
+                      : absolute(distance) / primal;
+    }
+};
+
+// One immutable snapshot per sweep. Device threads only need these fields,
+// not the entire settings object. A pass window can mature between batches.
+struct RecoveryWindow {
+    int updates, pass_window;
+    double fraction, growth, cap, balance, dual_ratio;
+    std::int64_t passes;
+    bool batch_due;
+
+    RecoveryWindow(const Settings& s, double dual, std::int64_t update, std::int64_t work)
+        : updates(s.penalty_stall_window), pass_window(s.penalty_stall_passes),
+          fraction(s.penalty_stall_fraction), growth(s.stalled_row_growth), cap(s.penalty_cap),
+          balance(s.penalty_balance_limit), dual_ratio(dual), passes(work),
+          batch_due(!s.stalled_row_batch || update % updates == 0) {}
 };
 
 // Track the original row violation even when (17) gives the row a small
@@ -109,39 +132,27 @@ struct RowProgress {
         return reactivated;
     }
 
-    PD_HD double floor(double penalty, double factor, double distance, double image, double rhs,
-                       double multiplier, bool equality, double primal_target, double comp_target,
-                       double dual_ratio, double balance, int window, double fraction,
-                       bool eligible = true, std::int64_t passes = 0, int pass_window = 0,
-                       bool* fired = nullptr, bool batch_due = true, double cap = infinity) {
-        if (fired)
-            *fired = false;
-        bool excess = !equality && distance > 0;
-        if (slack != excess)
-            stall = {};
+    struct Decision {
+        double floor;
+        bool fired; // A window can fire even if ordinary growth already reached the floor.
+    };
+
+    PD_HD Decision observe(const RecoveryWindow& w, double penalty, double ratio, bool excess,
+                           bool eligible) {
+        if (slack != excess) stall = {};
         slack = excess;
-        double ratio = absolute(distance) / primal_target;
-        if (excess) {
-            double scale = maximum(1, maximum(absolute(image), absolute(rhs)));
-            ratio = minimum(-multiplier, distance / scale) / comp_target;
-        }
-        stall.observe(ratio, pass_window && window < 4 ? 4 : window, fraction);
-        const bool due = stall.age >= window && batch_due;
+        stall.observe(ratio, w.pass_window && w.updates < 4 ? 4 : w.updates, w.fraction);
         if (stall.age == 0) {
             start_penalty = penalty;
-            start_pass = passes;
+            start_pass = w.passes;
         }
-        // Keep a mature observation until an eligible update. Long inner
-        // solves can exhaust a pass window before the update window.
-        const bool expensive = pass_window > 0 && stall.age >= 4 && passes - start_pass >= pass_window;
-        if (!eligible || !(due || expensive) || !(dual_ratio <= balance * ratio))
-            return penalty;
-        if (fired)
-            *fired = true;
-        // Credit every ordinary increase since this window started. Do not
-        // compound a full extra factor on top of growth already received.
+        const bool due = stall.age >= w.updates && w.batch_due;
+        const bool expensive = w.pass_window && stall.age >= 4 && w.passes - start_pass >= w.pass_window;
+        // Retain mature windows until eligible. Credit all growth since the
+        // start rather than multiplying the latest penalty a second time.
+        if (!eligible || !(due || expensive) || !(w.dual_ratio <= w.balance * ratio)) return {penalty, false};
         stall = {};
-        return minimum(cap, maximum(penalty, start_penalty * factor));
+        return {minimum(w.cap, maximum(penalty, start_penalty * w.growth)), true};
     }
 };
 

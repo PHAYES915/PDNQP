@@ -50,33 +50,28 @@ double proximal_shift(const SparseMatrix& Q, const Settings& s) {
         widest_row = std::max(widest_row, Q.offsets[i + 1] - Q.offsets[i]);
     }
     const double margin = s.gamma_margin * std::max(1.0, norm);
-    if (norm == 0)
-        return margin;
+    if (norm == 0) return margin;
     if (s.certified_proximal_shift) {
         // Section 3.1.2, (11). A Ritz estimate can miss negative curvature.
         // Gershgorin bounds the entire spectrum. Allow for rounding in the
         // accumulated row sums, the subtraction, and the shifted diagonal.
-        const double roundoff = 8 * std::numeric_limits<double>::epsilon() * (widest_row + 2.0) *
-                                std::max(1.0, norm);
+        const double roundoff =
+            8 * std::numeric_limits<double>::epsilon() * (widest_row + 2.0) * std::max(1.0, norm);
         return std::max(margin, roundoff) + std::max(0.0, -lower_bound);
     }
     std::mt19937_64 random(2026);
     Vector v(Q.rows), previous(Q.rows), diagonal, off;
-    for (double& value : v)
-        value = std::generate_canonical<double, 53>(random) - 0.5;
+    for (double& value : v) value = std::generate_canonical<double, 53>(random) - 0.5;
     double length = std::sqrt(dot(v, v));
-    for (double& value : v)
-        value /= length;
+    for (double& value : v) value /= length;
     double beta = 0, previous_ritz = infinity, estimate = lower_bound;
     const int limit = std::min(s.lanczos_steps, Q.rows);
     for (int t = 0; t < limit; ++t) {
         auto w = Q.multiply(v);
-        for (int i = 0; i < Q.rows; ++i)
-            w[i] -= beta * previous[i];
+        for (int i = 0; i < Q.rows; ++i) w[i] -= beta * previous[i];
         double alpha = dot(v, w);
         diagonal.push_back(alpha);
-        for (int i = 0; i < Q.rows; ++i)
-            w[i] -= alpha * v[i];
+        for (int i = 0; i < Q.rows; ++i) w[i] -= alpha * v[i];
         beta = std::sqrt(dot(w, w));
         if (beta <= 1e-14 * norm || t + 1 == limit || (t + 1) % 8 == 0) {
             double ritz = leftmost_ritz(diagonal, off, norm);
@@ -87,12 +82,10 @@ double proximal_shift(const SparseMatrix& Q, const Settings& s) {
             }
             previous_ritz = ritz;
         }
-        if (t + 1 == limit)
-            break;
+        if (t + 1 == limit) break;
         off.push_back(beta);
         previous.swap(v);
-        for (int i = 0; i < Q.rows; ++i)
-            v[i] = w[i] / beta;
+        for (int i = 0; i < Q.rows; ++i) v[i] = w[i] / beta;
     }
     // Section 3.1.2, (11), applied to the scaled Q. If the Lanczos budget
     // expires before stabilization, retain the Gershgorin lower bound. For
@@ -123,8 +116,7 @@ ScaledProblem scale_problem(const Problem& original, const Vector& x0, const Set
         for (int i = 0; i < A.rows; ++i) {
             row[i] = ruiz_factor(row[i]);
             out.row[i] *= row[i];
-            for (int k = A.offsets[i]; k < A.offsets[i + 1]; ++k)
-                A.values[k] *= row[i] * col[A.indices[k]];
+            for (int k = A.offsets[i]; k < A.offsets[i + 1]; ++k) A.values[k] *= row[i] * col[A.indices[k]];
         }
     }
     // QPALM Section 5.2 specifies the additional scalar left open in PDNQP.
@@ -141,8 +133,7 @@ ScaledProblem scale_problem(const Problem& original, const Vector& x0, const Set
                 row_sum += std::abs(p.Q.values[k] * (out.column[i] * out.column[p.Q.indices[k]]));
             size = std::max(size, row_sum);
         }
-        if (!std::isfinite(size))
-            throw std::runtime_error("nonfinite objective scaling norm");
+        if (!std::isfinite(size)) throw std::runtime_error("nonfinite objective scaling norm");
     }
     out.objective_scale = 1 / size;
     for (int i = 0; i < p.Q.rows; ++i) {
@@ -152,12 +143,10 @@ ScaledProblem scale_problem(const Problem& original, const Vector& x0, const Set
         for (int k = p.Q.offsets[i]; k < p.Q.offsets[i + 1]; ++k)
             p.Q.values[k] *= (out.column[i] * out.column[p.Q.indices[k]]) * out.objective_scale;
     }
-    for (int i = 0; i < A.rows; ++i)
-        p.b[i] *= out.row[i];
+    for (int i = 0; i < A.rows; ++i) p.b[i] *= out.row[i];
     p.constant *= out.objective_scale;
     out.inverse_gamma = proximal_shift(p.Q, s);
-    if (!std::isfinite(out.inverse_gamma))
-        throw std::runtime_error("nonfinite proximal shift");
+    if (!std::isfinite(out.inverse_gamma)) throw std::runtime_error("nonfinite proximal shift");
     return out;
 }
 
@@ -170,8 +159,7 @@ SparseMatrix inner_hessian(const Problem& p, double shift) {
             entries.push_back({i, p.Q.indices[k], p.Q.values[k]});
     }
     // Section 2.2, (8). The residual diagonal is populated with sigma at scaling time.
-    for (int i = residual; i < size; ++i)
-        entries.push_back({i, i, 1});
+    for (int i = residual; i < size; ++i) entries.push_back({i, i, 1});
     return SparseMatrix::from_entries(size, size, std::move(entries));
 }
 SparseMatrix inner_constraints(const Problem& p) {
@@ -180,8 +168,7 @@ SparseMatrix inner_constraints(const Problem& p) {
     for (int i = 0; i < m; ++i) {
         for (int k = p.A.offsets[i]; k < p.A.offsets[i + 1]; ++k)
             entries.push_back({i, p.A.indices[k], p.A.values[k]});
-        if (i >= p.equalities)
-            entries.push_back({i, n + i - p.equalities, -1});
+        if (i >= p.equalities) entries.push_back({i, n + i - p.equalities, -1});
         entries.push_back({i, residual + i, -1});
     }
     return SparseMatrix::from_entries(m, residual + m, std::move(entries));

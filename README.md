@@ -27,20 +27,28 @@ ctest --test-dir build-cuda -C Release --output-on-failure
 
 Choose the compute capability of the target device when building for another GPU. On Windows the executables have an `.exe` suffix. Visual Studio's multi-configuration generator puts them under `Release/`. The CLI selects CUDA by default in a CUDA build. The library accepts an explicit `pdnqp::Backend`.
 
-## Solver code
+## Reading the solver
 
-| File | Responsibility |
-| --- | --- |
-| [outer_solver.cpp](src/outer_solver.cpp) | Algorithm 3, multiplier and penalty updates, tolerance schedules, center acceptance, resource limits, and unscaling |
-| [equality_polish.cpp](src/equality_polish.cpp) | Optional original-coordinate audit and sparse LSQR correction for equality multipliers |
-| [polish.cpp](src/polish.cpp) | Shared correction schedule and optional joint active-face MINRES solve |
-| [inner_solver.cpp](src/inner_solver.cpp) | Algorithm 4, residual-consistent warm starts, inner Ruiz scaling, diagonal steps, trial acceptance, averages, stopping and restarts |
-| [cuda_kernels.cu](src/cuda_kernels.cu) and [execution.hpp](src/execution.hpp) | Device memory, reusable CSR descriptors, cuSPARSE SpMV, CUDA graph replay, parallel component updates and FP64 reductions |
-| [scaling.cpp](src/scaling.cpp) | Outer Ruiz sweeps, objective scaling, Lanczos estimate for `1/gamma`, and construction of the fixed inner Hessian and constraint patterns |
-| [certificates.hpp](src/certificates.hpp) and [anderson.hpp](src/anderson.hpp) | Box-aware infeasibility certificates and safeguarded Type-II Anderson acceleration |
-| [solver.hpp](include/pdnqp/solver.hpp) | Data model, all tuning parameters, warm starts, result codes, and original-space residuals |
+Start with [the public interface](include/pdnqp/solver.hpp) and [the dependency graph](docs/solver-dependencies.md). The graph includes a file index and lists which translation units depend on each header.
 
-The CPU and CUDA builds compile the same inner and outer algorithms. Each inner trial evaluates one product with each of `H`, `B`, and `Bᵀ`. The solver reuses these products for the componentwise absolute interaction sums in (31) and the averaged KKT residuals. CUDA graphs handle the trial and its accept/reject decision, the current-versus-average stopping check, and the restart from either candidate. The restart graphs compute (26)–(27) on the device. The host reads small control records at check boundaries. Sparse structures and vector addresses persist across outer iterations. Penalty changes trigger rescaling of the stored numerical values. Applying `H` and `B` separately keeps the penalty-weighted normal matrix implicit.
+| If you are changing… | Start here | Invariant |
+| --- | --- | --- |
+| Options and automatic policies | [Field registry](src/policies.hpp) and [Settings::resolved](src/problem.cpp) | Resolve once on the original model. The CLI rejects explicit assignments to fields owned by an active policy, even at their defaults. |
+| Fixed variables or scaling | [eliminate_fixed](src/outer_solver.cpp) and [scale_problem](src/scaling.cpp) | Keep free columns in CSR order. Reconstruct the full point before accepting a correction. |
+| Penalty growth or slack clearing | [update_penalties](src/outer_solver.cpp) and [RowProgress](src/adaptive_penalty.hpp) | Each completed update advances the row history once. Ordinary growth counts toward the window floor. |
+| Inner steps or restarts | [InnerSolver](src/inner_solver.cpp) | A continuation preserves the epoch, averages and check clocks. Only accepted steps advance the clocks. |
+| CUDA execution | [Execution primitives](src/execution.hpp) and [sparse kernels](src/cuda_kernels.cu) | Graph replay requires stable addresses. Primal mass updates must finish before dual rows read them. |
+| Terminal corrections | [Polishing](src/polish.cpp), [equality fitting](src/equality_polish.cpp) and [work budget](src/budget.hpp) | Work on a private point. Reserve enough work to verify it before committing. |
+| Counters or traces | [Work metrics](src/metrics.hpp) and [CLI output](src/main.cpp) | Only cumulative work carries across a presolve retry. The final point belongs to the last attempt. |
+
+### Following one outer update
+
+1. [Algorithm 3](src/outer_solver.cpp) starts or resumes a subproblem. Changed penalties require fresh equilibration. The Ruiz sweeps measure the same scaled entries that the final pass writes into the existing CSR storage.
+2. [Algorithm 4](src/inner_solver.cpp) computes one product each with `H`, `B` and `Bᵀ` per trial. The acceptance test and averaged KKT checks reuse those products. Equation (31) requires no extra sparse product.
+3. Once the inner solve converges, the outer loop updates the multipliers, checks [residuals](src/outer_residuals.hpp) and considers corrections and [infeasibility certificates](src/certificates.hpp). Samples capture the multiplier step before acceleration and the next penalty update.
+4. If the solve continues, the row policy compares current and previous residuals, updates the penalties and records any cleared multipliers. Clearing invalidates the cached dual product. [Anderson acceleration](src/anderson.hpp) can reuse history only while the map and feasibility regime remain compatible.
+
+The CPU and CUDA backends share both algorithms. Applying `H` and `B` separately keeps the penalty-weighted normal matrix implicit. CUDA graphs replay the trial and acceptance decision, the stopping check on the current and averaged points, and a restart from either point. The device evaluates (26) and (27). The host reads small control records at batch and check boundaries.
 
 ## Configuration and reproduction choices
 
