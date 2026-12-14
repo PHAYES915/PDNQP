@@ -46,6 +46,7 @@ def branch(model):
 
 
 def settings(model, trial, previous):
+    """Frozen December 13 reference for old logs and independent comparisons."""
     if trial["arm"] == "previous":
         return previous
     # Structural choices only. The named diagnostic arms explicitly remove
@@ -69,6 +70,18 @@ def settings(model, trial, previous):
             if trial["arm"] != "short_fit":
                 flags.update(multiplier_fit_sweeps=256)
     return [f"{key}={value}" for key, value in flags.items()]
+
+
+# Diagnostic interventions on the C++ candidate. The reference above stays
+# independent so a change in the resolver cannot change both comparison arms.
+INTERVENTIONS = {
+    "candidate": {},
+    "no_restore": dict(feasibility_polish_sweeps=0),
+    "early_tightening": dict(inner_tolerance_update_interval=1),
+    "short_fit": dict(multiplier_fit_sweeps=32),
+    "aggressive": dict(multiplier_fit_stall_checks=2, stalled_slack_clear=1, uniform_penalty_growth=1,
+                       penalty_growth=2, step_recovery=0.05, inner_tolerance_update_interval=3),
+}
 
 
 def report(folder):

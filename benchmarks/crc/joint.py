@@ -19,6 +19,7 @@ from row_shift_gpu import ROOT, digest, gpu_inventory, model_for, options, probe
 from row_shift_followup import audit
 from models import manifest
 from run_cutest import PROFILES, certificate
+from solver_policy import AUTO_CONFIG, effective_settings
 
 # Factorial design. Every comparison shares the same structural reference.
 ARMS = {
@@ -109,7 +110,34 @@ def schedule(panel):
                        pass_cap=passes, time_limit=240 if panel in LOCAL else seconds, interval=interval)
 
 
-def settings(model, trial):
+def candidate_expansions(solver, data, table):
+    """Resolve once per model/profile outside the timed solves."""
+    expansions = {}
+    for trial in table:
+        if "phase" not in trial or trial["arm"] in ("previous", "infrastructure"):
+            continue
+        key = (trial["problem"], trial["profile"])
+        if key in expansions:
+            continue
+        path = data / (key[0] + ".qp")
+        tol = PROFILES[key[1]][0]
+        command = [solver.resolve(), path, "--config", AUTO_CONFIG, "--set", f"abs_tol={tol}",
+                   "--set", f"rel_tol={tol}"]
+        expansions[key] = effective_settings(command, digest(path), tol)
+    return {f"{name}/{profile}": values for (name, profile), values in expansions.items()}
+
+
+def settings(model, trial, expansions=None):
+    # New audit and review runs use the solver as the only policy source.
+    # The original Python derivation remains available for old archives.
+    if expansions is not None and "phase" in trial and trial["arm"] not in ("previous", "infrastructure"):
+        values = dict(expansions["{problem}/{profile}".format(**trial)])
+        values.update(outer_trace_interval=trial["interval"], kkt_pass_limit=trial["pass_cap"],
+                      time_limit=trial["time_limit"])
+        if "study" in trial:
+            return None, review_panels.settings(model, trial, None, resolved=values)
+        values.update(audit_target.INTERVENTIONS[trial["arm"]])
+        return None, [f"{k}={v}" for k, v in values.items()]
     # Fixed-heavy equality models retain the 8192-sweep projection control.
     rows, eq = len(model[3]), model[4]
     reference = "both-face-row-shift-metric" if eq and eq >= 0.95 * rows else "row-shift-metric"
@@ -166,12 +194,12 @@ def trace_rows(blob, row):
 
 
 def trial_group(task):
-    group, args, out, saved = task
+    group, args, out, saved, expansions = task
     name = group[0][1]["problem"]
     path, sha, model = model_for(args.data, name)
     records = []
     for i, trial in group:
-        config, flags = settings(model, trial)
+        config, flags = settings(model, trial, expansions)
         tol = PROFILES[trial["profile"]][0]
         paper = manifest()[name]
         expected = dict(**trial, index=i, model_sha256=sha, config_sha256=digest(config) if config else None,
@@ -252,6 +280,7 @@ def execute(args):
         out.mkdir()
         meta = dict(panel=args.panel, backend=args.backend, gpu=gpu, solver_sha256=digest(args.solver),
                     job_id=os.environ.get("SLURM_JOB_ID"), workers=args.workers,
+                    candidate_settings=candidate_expansions(args.solver, args.data, table),
                     schedule_sha256=plan_digest(table), warm_context=args.backend == "cuda",
                     source_manifest=digest(ROOT/"SHA256SUMS") if (ROOT/"SHA256SUMS").exists() else None)
         info.write_text(json.dumps(meta, indent=2))
@@ -266,6 +295,10 @@ def execute(args):
             raise ValueError("Incomplete run or mismatched plan")
         if meta["source_manifest"] and digest(out.parent/"SHA256SUMS") != meta["source_manifest"]:
             raise ValueError("Unexpected source manifest")
+        if "candidate_settings" in meta and args.solver is not None:
+            if (digest(args.solver) != meta["solver_sha256"] or
+                    candidate_expansions(args.solver, args.data, table) != meta["candidate_settings"]):
+                raise ValueError("Solver or resolved candidate settings changed")
         if args.panel in review_panels.PANELS + review_panels.LOCAL and (
                 meta["warm_context"] != (args.backend == "cuda") or
                 ((args.backend == "cuda" or args.panel.endswith("-cadence")) and meta["workers"] != 1)):
@@ -283,7 +316,7 @@ def execute(args):
     output.writeheader()
     results = []
     with ThreadPoolExecutor(args.workers) as pool:
-        for batch in pool.map(trial_group, ((g, args, out, saved) for g in groups)):
+        for batch in pool.map(trial_group, ((g, args, out, saved, meta.get("candidate_settings")) for g in groups)):
             if saved is None:
                 with log.open("a") as stream:
                     for row in batch:

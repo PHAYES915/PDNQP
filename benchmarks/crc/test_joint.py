@@ -18,7 +18,8 @@ class JointTests(unittest.TestCase):
     def test_consolidated_controls(self):
         exe = os.environ["PDNQP_TEST_SOLVER"]
         def read(*args):
-            return dict(line.split("=", 1) for line in subprocess.check_output([exe, *args], text=True).splitlines())
+            lines = subprocess.check_output([exe, *args], text=True).splitlines()
+            return dict(line.split("=", 1) for line in lines if not line.startswith("#"))
         public = read("--defaults")
         expert = read("--expert-defaults")
         policies = {name + "_policy" for name in
@@ -126,6 +127,7 @@ class JointTests(unittest.TestCase):
                 self.assertEqual(manifest["review-core"], list(joint.schedule("review-core")))
                 self.assertTrue(all(package.stem + "/" + name in f.getnames() for name in
                                     ("src/polish.hpp", "src/polish.cpp", "benchmarks/crc/review_panels.py",
+                                     "src/model_digest.hpp", "benchmarks/configs/automatic-solver.cfg",
                                      "tests/cuda_spmv_tests.cu")))
         for name, arm, k in (("CLEUVEN3", "column_mass", "scaled_primal_mass"),
                              ("MPC3", "balance", "balance_penalty_growth"),

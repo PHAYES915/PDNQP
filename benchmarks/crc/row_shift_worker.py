@@ -59,7 +59,8 @@ def main():
     run(sys.executable, "-u", runner, "run", "benchmark-data", out, "--solver", solver,
         "--backend", "cuda", "--panel", panel, timeout=720)
     with (out / "summary.csv").open("x") as summary:
-        run(sys.executable, runner, "verify", "benchmark-data", out, "--panel", panel, stdout=summary)
+        replay = ["--solver", solver] if runner.name == "joint.py" else []
+        run(sys.executable, runner, "verify", "benchmark-data", out, "--panel", panel, *replay, stdout=summary)
     if panel.startswith("joint-"):
         run(sys.executable, root / "benchmarks/crc/joint_report.py", out, out / "analysis")
     if panel == "audit-target":

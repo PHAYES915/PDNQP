@@ -41,7 +41,7 @@ OVERRIDES = {
 }
 
 
-def settings(model, trial, previous):
+def settings(model, trial, previous, resolved=None):
     arm = trial["arm"]
     if arm == "previous":
         return previous
@@ -49,8 +49,11 @@ def settings(model, trial, previous):
         flags = dict(k.split("=", 1) for k in previous)
         flags["stop_check_interval"] = 8
     else:
-        frozen = audit_target.settings(model, dict(trial, arm="candidate"), previous)
-        flags = dict(k.split("=", 1) for k in frozen)
+        if resolved is None:
+            frozen = audit_target.settings(model, dict(trial, arm="candidate"), previous)
+            flags = dict(k.split("=", 1) for k in frozen)
+        else:
+            flags = dict(resolved)
         if arm.startswith("cadence_"):
             flags["stop_check_interval"] = int(arm.split("_")[1])
         elif arm == "dual_start":

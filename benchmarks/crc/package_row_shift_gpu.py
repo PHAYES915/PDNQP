@@ -28,7 +28,7 @@ def freeze(destination, panel):
              *(ROOT / "tests").glob("*.cpp"), *(ROOT / "tests").glob("*.cu")]
     files += [ROOT / "benchmarks" / name for name in (
         "cutest107.csv", "models.py", "run_cutest.py", "work_budget.py", "outer_convergence.py",
-        "configs/fixed-equalities.cfg", "crc/solver_policy.py", "crc/experiment.json",
+        "configs/fixed-equalities.cfg", "configs/automatic-solver.cfg", "crc/solver_policy.py", "crc/experiment.json",
         "crc/row_shift_gpu.py", "crc/row_shift_followup.py", "crc/row_shift_gpu.sbatch",
         "crc/row_shift_worker.py", "crc/package_row_shift_gpu.py", "crc/joint.py",
         "crc/joint_report.py", "crc/joint_report.html", "crc/audit_target.py", "crc/review_panels.py")]

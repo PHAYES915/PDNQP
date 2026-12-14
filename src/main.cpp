@@ -1,4 +1,5 @@
 #include "pdnqp/solver.hpp"
+#include "model_digest.hpp"
 #include "policies.hpp"
 #include <cmath>
 #include <fstream>
@@ -134,7 +135,21 @@ const char* acceptance_name(pdnqp::EqualityAcceptance acceptance) {
     default: return "none";
     }
 }
-void set(Settings& s, const std::string& line) {
+struct Inputs {
+    Settings settings;
+    std::set<std::string> assigned;
+    std::vector<std::string> headers;
+};
+
+std::string replay_header(const Settings& s, const std::string& model) {
+    std::ostringstream out;
+    out << "# pdnqp-resolved-v1 sha256=" << pdnqp::model_sha256(model) << std::setprecision(17)
+        << " abs_tol=" << s.abs_tol << " rel_tol=" << s.rel_tol;
+    return out.str();
+}
+
+void set(Inputs& input, const std::string& line) {
+    auto& s = input.settings;
     auto pos = line.find('=');
     if (pos == std::string::npos)
         throw std::runtime_error("expected name=value: " + line);
@@ -156,6 +171,7 @@ void set(Settings& s, const std::string& line) {
         throw std::runtime_error("unknown parameter: " + key);
     if (used != val.size())
         throw std::runtime_error("invalid value for " + key);
+    input.assigned.insert(key);
 }
 void print_settings(const Settings& s, bool expanded) {
     if (!expanded)
@@ -169,16 +185,21 @@ void print_settings(const Settings& s, bool expanded) {
         if (expanded || !field.expert)
             std::cout << key << '=' << s.*(field.member) << '\n';
 }
-void config(Settings& s, const std::string& path) {
+void config(Inputs& input, const std::string& path) {
     std::ifstream f(path);
     if (!f)
         throw std::runtime_error("cannot open settings file: " + path);
     std::string line;
     while (std::getline(f, line)) {
+        line = trim(line);
+        if (line.rfind("# pdnqp-resolved", 0) == 0)
+            input.headers.push_back(line);
         auto setting = trim(line.substr(0, line.find('#')));
         if (!setting.empty())
-            set(s, setting);
+            set(input, setting);
     }
+    if (f.bad())
+        throw std::runtime_error("cannot read settings file: " + path);
 }
 void number(std::ostream& out, double x) {
     if (std::isfinite(x))
@@ -198,7 +219,8 @@ void array(std::ostream& out, const pdnqp::Vector& values) {
 } // namespace
 int main(int argc, char** argv) {
     try {
-        Settings settings;
+        Inputs input;
+        auto& settings = input.settings;
         if (argc == 2 && (std::string(argv[1]) == "--defaults" || std::string(argv[1]) == "--expert-defaults")) {
             print_settings(settings, std::string(argv[1]) == "--expert-defaults");
             return 0;
@@ -208,7 +230,8 @@ int main(int argc, char** argv) {
                          "[--solution FILE] [--trace FILE] [--warm-context]\n"
                          "pdnqp-solve --defaults | --expert-defaults\n"
                          "Use --defaults to list policies and limits. Each policy accepts manual (default) or auto.\n"
-                         "Add --effective-settings to print resolved values without solving.\n";
+                         "Use --expert-defaults for a portable numeric baseline.\n"
+                         "Add --effective-settings to pin resolved values to this model and tolerances without solving.\n";
             return argc < 2 ? 2 : 0;
         }
 #ifdef PDNQP_HAS_CUDA
@@ -232,9 +255,9 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("missing value for " + option);
             std::string value = argv[i];
             if (option == "--config")
-                config(settings, value);
+                config(input, value);
             else if (option == "--set")
-                set(settings, value);
+                set(input, value);
             else if (option == "--solution")
                 solution = value;
             else if (option == "--trace")
@@ -250,9 +273,20 @@ int main(int argc, char** argv) {
             settings.outer_trace_interval = 32;
         if (!trace.empty() && trace == solution)
             throw std::runtime_error("trace and solution need separate files");
+        pdnqp::validate_policies(settings, input.assigned);
+        std::string header;
+        if (effective || !input.headers.empty()) {
+            header = replay_header(settings, argv[1]);
+            for (const auto& pin : input.headers)
+                if (pin != header)
+                    throw std::runtime_error("resolved configuration does not match the model SHA-256 or final "
+                                             "tolerances. Regenerate it with --effective-settings");
+        }
         auto p = pdnqp::read_problem(argv[1]);
         if (effective) {
-            print_settings(settings.resolved(p), true);
+            auto resolved = settings.resolved(p);
+            std::cout << header << '\n';
+            print_settings(resolved, true);
             return 0;
         }
         if (warm_context) {

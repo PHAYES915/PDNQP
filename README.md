@@ -57,7 +57,7 @@ The CPU and CUDA builds compile the same inner and outer algorithms. Each inner 
 | Final corrections | `polish_policy` |
 | Acceleration and CUDA | `anderson_memory`, `penalty_metric_anderson`, `short_row_spmv` |
 
-Use [automatic-solver.cfg](benchmarks/configs/automatic-solver.cfg) to reproduce the [audited candidate](benchmarks/crc/audit_target.py). It enables the five policies, the penalty-weighted Anderson metric and short-row CUDA products. The last two switches remain independent. The original [automatic-controls.cfg](benchmarks/configs/automatic-controls.cfg) still enables only the penalty and inner policies.
+**Automatic policies are experimental.** Their thresholds came from a small set of CUTEst cases. Manual mode remains the library default. Use [automatic-solver.cfg](benchmarks/configs/automatic-solver.cfg) to reproduce the [audited candidate](benchmarks/crc/audit_target.py). It enables the five policies, the penalty-weighted Anderson metric and short-row CUDA products. The last two switches remain independent. The original [automatic-controls.cfg](benchmarks/configs/automatic-controls.cfg) still enables only the penalty and inner policies.
 
 ```sh
 ./build/pdnqp-solve benchmark-data/MPC3.qp --backend cpu --config benchmarks/configs/automatic-solver.cfg
@@ -65,7 +65,9 @@ Use [automatic-solver.cfg](benchmarks/configs/automatic-solver.cfg) to reproduce
 ./build/pdnqp-solve benchmark-data/MPC3.qp --backend cpu --config resolved.cfg
 ```
 
-Policies use the original matrix before elimination or scaling. The high-accuracy schedule applies when both requested tolerances are at most `1e-6`. Standard accuracy uses `1e-4` for both. A nondefault value for a field that a policy sets directly triggers a configuration error. To customize that field, edit the exported `resolved.cfg`. This export requires no solve or CUDA initialization.
+Policies inspect the original matrix before elimination or scaling. The high-accuracy schedule applies only when both requested tolerances are at most `1e-6`. **Every other combination uses the standard schedule**, including two `1e-5` tolerances or mixed `1e-6` and `1e-4` tolerances. This choice leaves the requested stopping tolerances intact. Only the matched `1e-4` and `1e-6` pairs were used to tune the schedules.
+
+An automatic policy owns a [fixed list of fields](src/policies.hpp) on every model. The CLI rejects any explicit assignment to an owned field in a file or on the command line, even when its value is the default. It checks the final selector values after processing all options. For example, `penalty_policy=auto` conflicts with `uniform_penalty_growth=0`, and `scaling_policy=auto` conflicts with `sigma_init=20` and `check_interval=96`. To customize an owned field, export `--effective-settings` and edit the manual expansion. Direct C++ assignments to plain numeric members retain no assignment history. C++ callers should call `resolved(problem)` first and then set their overrides on the returned copy.
 
 | Policy set to `auto` | Automatic behavior |
 | --- | --- |
@@ -73,7 +75,9 @@ Policies use the original matrix before elimination or scaling. The high-accurac
 | `convergence_policy` | Floor the center threshold at the requested tolerance, require original-coordinate KKT checks and check original complementarity when inequalities exist. |
 | `polish_policy` | Fit multipliers for up to 32 sweeps, or 256 on sparse mixed models. Use active-set fitting and slack repair for inequalities. Dense mixed models use two stall checks. Equality-only problems get up to 8,192 feasibility sweeps. At 95% or more equalities, use 300 face steps or 8,192 projection sweeps for the mostly fixed case. High accuracy adds 30 dual polish steps. |
 
-When automatic scaling selects fixed-variable elimination, automatic penalties scale the starting penalty by row count and use `sigma_init=60` at standard accuracy or `180` at high accuracy. The automatic inner policy then uses `check_interval=24`. Nondefault values of `sigma_init` and `check_interval` take precedence. The legacy `selective_tuning` switch retains its standard-accuracy rule.
+Automatic scaling owns the entire fixed-variable schedule even when both the penalty and inner policies are manual. Eligible models get row-scaled initial penalties, `sigma_init=60` at standard accuracy or `180` at high accuracy, and `check_interval=24`. A manual `stop_check_interval` must be at most 24 when scaling is automatic. The legacy `selective_tuning` switch retains its standard-accuracy rule in manual mode.
+
+A mixed problem is dense for this schedule when `nnz(A) > 32 * rows`. Exactly 32 entries per row on average selects the sparse branch. A single large linking row can move a model into the dense branch. This is a known limitation of the benchmark heuristic. The 95% equality test is inclusive.
 
 ### Detailed tuning and experiments
 
@@ -153,17 +157,20 @@ Automatic penalties use a row-specific shift floor, an original-coordinate feasi
 
 ### Checking reproducibility
 
-The [CPU comparison](benchmarks/crc/check_consolidation.py) accepts a previous executable that supports `--expert-defaults` and `--effective-settings`. It compares all 107 models at both tolerances with the original candidate flags and the compact configuration. The default limit is 1,500 KKT passes per trial. Add `--legacy` to include both original CPU screens with their original settings and limits. The check requires identical effective settings, solution files, non-timing metrics and sampled traces. A wall-clock cutoff invalidates the comparison. Reaching the same work limit in both builds counts as a match, even when the model remains unsolved.
+Use `--expert-defaults` to save the 90 numeric defaults for portable manual runs. The short `--defaults` listing is for discovery. Use `--effective-settings` to capture a specific run after all options are applied. This reads the model without solving or initializing CUDA. The first comment records a SHA-256 digest of the model file bytes and both tolerances. Loading a pinned file checks the model and final tolerances, even after later overrides. Regenerate the export when the model, file encoding or requested tolerances change. Older files without that header remain portable and cannot detect a stale model.
 
 ```sh
-python benchmarks/crc/check_consolidation.py ./previous/pdnqp-solve ./build/pdnqp-solve comparison.csv --legacy
-./build/pdnqp-solve --defaults > baseline.cfg
+./build/pdnqp-solve --expert-defaults > baseline.cfg
 ./build/pdnqp-solve examples/HS44.qp --config baseline.cfg --set abs_tol=1e-6 --set rel_tol=1e-6
 ```
 
-Configuration entries are `name=value`, with optional `#` comments. Later options override earlier ones. The library accepts primal and multiplier starts in original coordinates through `pdnqp::Start`. The benchmark CLI starts both at zero. The JSON result reports solver-call seconds, status, original objective and residuals, gamma in outer-scaled coordinates, outer calls, accepted iterations, rejected trials and inner KKT passes.
+The [comparison guide and results](benchmarks/parity/README.md) cover the published `9f630b6` baseline and a separate historical check against `6913027`. The [driver](benchmarks/crc/check_consolidation.py) runs 15 longer cases and a 1,500-pass screen at both accuracies by default. Each row records binary hashes. A timeout leaves the comparison inconclusive, preserves completed rows and causes a nonzero exit after the remaining trials. Matching work limits show reproducibility within that budget.
 
-Windows PowerShell can write the configuration in the CLI's text encoding with `.\build\pdnqp-solve.exe --defaults | Set-Content -Encoding ascii baseline.cfg`.
+New audit and review experiments read the candidate settings from the C++ solver before timing, then apply the requested diagnostic overrides. They record each expansion in `provenance.json`. Verification with `--solver` recomputes those expansions and checks the binary hash. The Python policy remains an independent reference for historical logs and parity tests.
+
+Configuration entries are `name=value`, with optional `#` comments. Later assignments to the same key override earlier ones, subject to policy ownership and replay checks. The library accepts primal and multiplier starts in original coordinates through `pdnqp::Start`. The benchmark CLI starts both at zero. The JSON result reports solver-call seconds, status, original objective and residuals, gamma in outer-scaled coordinates, outer calls, accepted iterations, rejected trials and inner KKT passes.
+
+Windows PowerShell can write the configuration in the CLI's text encoding with `.\build\pdnqp-solve.exe --expert-defaults | Set-Content -Encoding ascii baseline.cfg`.
 
 Experimental tuning is opt-in. Set `selective_tuning=1` to enable fixed-variable elimination,
 row-scaled initial penalties and a 24-step check cadence for equality-only problems with at least

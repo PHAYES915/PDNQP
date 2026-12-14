@@ -128,32 +128,7 @@ void Problem::validate() const {
     }
 }
 void Settings::validate() const {
-    for (const auto& field : policy_fields) {
-        Policy policy = this->*field.member;
-        require(policy == Policy::manual || policy == Policy::automatic, "invalid solver policy");
-    }
-    if (penalty_policy == Policy::automatic) {
-        const PenaltyTuning d;
-        require(!adaptive_penalties && !stalled_row_growth && !stall_eligibility && !original_feasibility_guard &&
-                    penalty_stall_window == d.penalty_stall_window && !uniform_penalty_growth &&
-                    penalty_growth == d.penalty_growth && !stalled_slack_clear && !row_penalty_shift_ratio,
-                "automatic penalty policy conflicts with explicit growth settings");
-    }
-    if (inner_policy == Policy::automatic)
-        require(!stop_check_interval && !step_recovery && inner_tolerance_update_interval == 1 &&
-                    !consistent_dual_start && !tighten_on_center_move && !feasibility_forcing_fraction,
-                "automatic inner policy conflicts with explicit step or tolerance settings");
-    if (scaling_policy == Policy::automatic)
-        require(!selective_tuning && !eliminate_fixed_variables && !curvature_objective_scaling,
-                "automatic scaling conflicts with explicit scaling or presolve settings");
-    if (convergence_policy == Policy::automatic)
-        require(!original_complementarity && !center_tolerance_floor && !original_coordinate_stop,
-                "automatic convergence conflicts with explicit stopping settings");
-    if (polish_policy == Policy::automatic)
-        require(!equality_dual_polish_steps && !equality_face_polish_steps && !equality_dual_projection_sweeps &&
-                    !multiplier_fit_sweeps && !multiplier_fit_stall_checks && !active_set_fit &&
-                    !repair_slack_multipliers && !feasibility_polish_sweeps,
-                "automatic polish conflicts with explicit fitting or restoration settings");
+    validate_policies(*this);
     auto positive = [](double x) {
         return std::isfinite(x) && x > 0;
     };

@@ -5,11 +5,13 @@
 #include "equality_face.hpp"
 #include "inner_solver.hpp"
 #include "polish.hpp"
+#include "policies.hpp"
 #include "outer_residuals.hpp"
 #include "scaling.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <iterator>
 #include <random>
 #include <stdexcept>
 using namespace pdnqp;
@@ -568,10 +570,55 @@ void test_control_policies() {
     auto high = controls.resolved(fixed);
     check(high.sigma_init == 180 && high.equality_dual_polish_steps == 30,
           "high accuracy retains the stronger fixed-variable start and dual fit");
-    controls.sigma_init = 35;
-    controls.check_interval = 11;
-    auto custom = controls.resolved(fixed);
-    check(custom.sigma_init == 35 && custom.check_interval == 11, "keep explicit nondefault start and interval");
+    // All 32 policy subsets must resolve before any solve, with an atomic
+    // fixed-equality schedule even if both original controllers are manual.
+    for (int mask = 0; mask < 32; ++mask) {
+        Settings subset;
+        if (mask & 1) subset.scaling_policy = Policy::automatic;
+        if (mask & 2) subset.penalty_policy = Policy::automatic;
+        if (mask & 4) subset.inner_policy = Policy::automatic;
+        if (mask & 8) subset.convergence_policy = Policy::automatic;
+        if (mask & 16) subset.polish_policy = Policy::automatic;
+        for (double absolute : {1e-4, 1e-5, 1e-6, 1e-7}) {
+            for (double relative : {1e-4, 1e-6}) {
+                subset.abs_tol = absolute;
+                subset.rel_tol = relative;
+                const bool tight = absolute <= 1e-6 && relative <= 1e-6;
+                auto s = subset.resolved(fixed);
+                check(s.eliminate_fixed_variables == (mask & 1) && s.scale_initial_penalty_by_rows == (mask & 1) &&
+                          s.check_interval == ((mask & 1) ? 24 : 96) &&
+                          s.sigma_init == ((mask & 1) ? (tight ? 180 : 60) : 20) &&
+                          s.stalled_row_growth == ((mask & 2) ? 2 : 0) &&
+                          s.stop_check_interval == ((mask & 4) ? 8 : 0) &&
+                          s.center_tolerance_floor == bool(mask & 8) &&
+                          s.equality_dual_polish_steps == ((mask & 16) && tight ? 30 : 0) &&
+                          s.equality_dual_projection_sweeps == ((mask & 16) ? 8192 : 0),
+                      "policy subset changed another policy's fixed-case controls");
+                s.resolved(fixed);
+                subset.resolved(mixed);
+                subset.resolved(box);
+            }
+        }
+    }
+    for (int eq_rows : {18, 19, 20}) {
+        auto boundary = make(1, {}, {0}, 20, {}, Vector(20), eq_rows, {-1}, {1});
+        auto s = controls.resolved(boundary);
+        check(s.curvature_objective_scaling == (eq_rows >= 19) &&
+                  s.uniform_penalty_growth == (eq_rows >= 19) &&
+                  s.equality_face_polish_steps == (eq_rows >= 19 ? 300 : 0) &&
+                  s.feasibility_polish_sweeps == (eq_rows == 20 ? 8192 : 0),
+              "95 percent is inclusive but restoration still requires all equalities");
+    }
+    for (int nnz : {63, 64, 65}) {
+        std::vector<Entry> entries{{0, 0, 1}};
+        for (int j = 0; j < nnz - 1; ++j)
+            entries.push_back({1, j, 1});
+        auto linking = make(64, {}, Vector(64), 2, entries, {0, 0}, 1, Vector(64), Vector(64, 1));
+        auto s = controls.resolved(linking);
+        check(s.multiplier_fit_sweeps == (nnz > 64 ? 32 : 256) &&
+                  s.penalty_stall_window == (nnz > 64 ? 16 : 32),
+              "a single linking row can cross the strict mean-density threshold");
+    }
     Settings legacy;
     legacy.selective_tuning = 1;
     check(legacy.resolved(fixed).sigma_init == 60, "legacy selection still applies at standard accuracy");
@@ -579,6 +626,65 @@ void test_control_policies() {
     check(!legacy.resolved(fixed).eliminate_fixed_variables, "legacy selection stays off at tighter tolerances");
     fixed.upper = fixed.lower;
     check(!controls.resolved(fixed).eliminate_fixed_variables, "all-fixed problems skip the reduction");
+}
+
+void test_policy_matrix(const Problem& p) {
+    // Test every selector subset on an actual export without allocating a device.
+    for (double tol : {1e-4, 1e-6}) {
+        for (unsigned mask = 0; mask < (1u << std::size(policy_fields)); ++mask) {
+            Settings request;
+            request.abs_tol = request.rel_tol = tol;
+            unsigned bit = 1;
+            for (const auto& field : policy_fields) {
+                if (mask & bit)
+                    request.*field.member = Policy::automatic;
+                bit <<= 1;
+            }
+            const auto s = request.resolved(p);
+            for (const auto& field : policy_fields)
+                check(s.*field.member == Policy::manual, "unresolved selector in manual expansion");
+            const bool reduced = s.eliminate_fixed_variables;
+            check(s.scale_initial_penalty_by_rows == reduced && s.check_interval == (reduced ? 24 : 96) &&
+                      s.sigma_init == (reduced ? (tol == 1e-6 ? 180 : 60) : 20),
+                  "partial fixed-variable schedule");
+        }
+    }
+}
+
+void test_policy_replay(Backend backend) {
+    // Compare manual and automatic on the same backend. Exercise short-row
+    // products and a long linking row, with and without parallel mass sums.
+    for (int width : {4, 96}) {
+        std::vector<Entry> q, a{{1, 0, 1}};
+        for (int i = 0; i < width; ++i) {
+            q.push_back({i, i, 1});
+            a.push_back({0, i, 1});
+        }
+        auto p = make(width, q, Vector(width), 2, a, {1, 0.5}, 1, Vector(width, -2), Vector(width, 2));
+        Settings request;
+        request.scaling_policy = request.penalty_policy = request.inner_policy = Policy::automatic;
+        request.convergence_policy = request.polish_policy = Policy::automatic;
+        request.short_row_spmv = request.penalty_metric_anderson = 1;
+        request.warp_mass = width > 32;
+        request.outer_trace_interval = 1;
+        request.kkt_pass_limit = 4000;
+        const auto manual = request.resolved(p);
+        const auto a1 = solve(p, request, backend);
+        const auto a2 = solve(p, manual, backend);
+        check(a1.inner_iterations > 0 && a1.status != Status::numerical_error && a1.status == a2.status &&
+                  a1.kkt_passes == a2.kkt_passes && a1.inner_iterations == a2.inner_iterations &&
+                  a1.completed_outer_updates == a2.completed_outer_updates && a1.x == a2.x && a1.lambda == a2.lambda &&
+                  a1.outer_trace.size() == a2.outer_trace.size() && !a1.outer_trace.empty(),
+              "manual replay changed the solve on the selected backend");
+        for (std::size_t i = 0; i < a1.outer_trace.size(); ++i) {
+            const auto& x = a1.outer_trace[i];
+            const auto& y = a2.outer_trace[i];
+            check(x.update == y.update && x.passes == y.passes && x.sigma_max == y.sigma_max &&
+                      x.multiplier_inf == y.multiplier_inf && x.primal_ratio == y.primal_ratio &&
+                      x.dual_ratio == y.dual_ratio && x.anderson_applied == y.anderson_applied,
+                  "manual replay changed an outer iteration");
+        }
+    }
 }
 
 void test_row_windows() {
@@ -1060,6 +1166,13 @@ void test_adaptive_penalties(Backend backend) {
 } // namespace
 int main(int argc, char** argv) {
     try {
+        if (argc >= 2 && std::string(argv[1]) == "policies") {
+            check(argc > 2, "expected one or more PDNQP1 files");
+            for (int i = 2; i < argc; ++i)
+                test_policy_matrix(read_problem(argv[i]));
+            std::cout << "Checked all policy combinations at both accuracies on " << argc - 2 << " models\n";
+            return 0;
+        }
         test_equality_polish();
         test_equality_face_repair();
         test_equality_face_start();
@@ -1077,6 +1190,7 @@ int main(int argc, char** argv) {
         test_joint_updates(backend);
         test_row_windows();
         test_control_policies();
+        test_policy_replay(backend);
         test_inner_controls();
         test_original_measurement();
         test_polish_pipeline(backend);

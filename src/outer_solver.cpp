@@ -131,7 +131,7 @@ Settings Settings::resolved(const Problem& p) const {
     const Settings defaults;
     const int rows = p.A.rows;
     const bool equality = rows && p.equalities == rows;
-    const bool mostly_equality = rows && p.equalities >= 0.95 * rows;
+    const bool mostly_equality = rows && 20LL * p.equalities >= 19LL * rows;
     const bool inequalities = p.equalities < rows;
     const bool mixed = p.equalities > 0 && inequalities;
     const bool dense = mixed && p.A.values.size() > 32ULL * rows;
@@ -143,16 +143,18 @@ Settings Settings::resolved(const Problem& p) const {
 
     if (scaling_policy == Policy::automatic)
         settings.curvature_objective_scaling = mostly_equality;
-    if (fixed && (legacy || scaling_policy == Policy::automatic)) {
+    if (fixed && scaling_policy == Policy::automatic) {
         settings.eliminate_fixed_variables = 1;
-        // Leave the two original controllers independent when scaling is manual.
-        if (legacy || penalty_policy == Policy::automatic) {
-            settings.scale_initial_penalty_by_rows = 1;
-            if (sigma_init == defaults.sigma_init)
-                settings.sigma_init = high ? 180 : 60;
-        }
-        if ((legacy || inner_policy == Policy::automatic) && check_interval == defaults.check_interval &&
-            stop_check_interval <= 24)
+        settings.scale_initial_penalty_by_rows = 1;
+        settings.sigma_init = high ? 180 : 60;
+        settings.check_interval = 24;
+    } else if (fixed && legacy) {
+        // Preserve the original selective_tuning contract for archived manual runs.
+        settings.eliminate_fixed_variables = 1;
+        settings.scale_initial_penalty_by_rows = 1;
+        if (sigma_init == defaults.sigma_init)
+            settings.sigma_init = 60;
+        if (check_interval == defaults.check_interval && stop_check_interval <= 24)
             settings.check_interval = 24;
     }
     if (penalty_policy == Policy::automatic && rows) {
