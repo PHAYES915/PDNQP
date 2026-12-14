@@ -4,6 +4,8 @@
 #include "equality_polish.hpp"
 #include "equality_face.hpp"
 #include "inner_solver.hpp"
+#include "polish.hpp"
+#include "outer_residuals.hpp"
 #include "scaling.hpp"
 #include <algorithm>
 #include <cmath>
@@ -476,6 +478,372 @@ void test_anderson_metric() {
           "metric Anderson retains the gain safeguard and sign projection");
 }
 
+void test_control_policies() {
+    auto mixed = make(2, {}, {0, 0}, 2, {{0, 0, 1}, {1, 1, 1}}, {1, 0}, 1, {-2, -2}, {2, 2});
+    Settings request;
+    request.penalty_policy = Policy::automatic;
+    request.penalty_cap = 5;
+    request.sigma_init = 2;
+    auto row = request.resolved(mixed);
+    check(row.stalled_row_growth == 2 && row.penalty_stall_window == 32 && row.original_coordinate_stop &&
+              !row.stop_check_interval && row.penalty_cap == 5 && row.sigma_init == 2,
+          "penalty policy is independent of the inner policy and preserves explicit limits");
+    request.inner_policy = Policy::automatic;
+    request.inner_limit = 7;
+    auto sparse = request.resolved(mixed);
+    check(sparse.consistent_dual_start && sparse.inner_limit == 7 && sparse.stop_check_interval == 8 &&
+              sparse.feasibility_forcing_fraction == 0.05 && sparse.tighten_on_center_move &&
+              sparse.inner_policy == Policy::manual && sparse.penalty_policy == Policy::manual,
+          "sparse mixed controls resolve to a replayable manual configuration");
+    auto eq = mixed;
+    eq.equalities = 2;
+    auto equality = request.resolved(eq);
+    check(equality.uniform_penalty_growth && !equality.consistent_dual_start &&
+              equality.penalty_stall_window == 16 && !equality.feasibility_polish_sweeps,
+          "policy selection does not leak between problems or turn on polishing");
+    mixed.equalities = 0;
+    auto inequalities = request.resolved(mixed);
+    check(!inequalities.uniform_penalty_growth && !inequalities.stalled_slack_clear &&
+              !inequalities.consistent_dual_start, "inequality-only controls stay conservative");
+    auto box = make(1, {}, {0}, 0, {}, {}, 0, {-1}, {1});
+    check(!request.resolved(box).stalled_row_growth, "no penalty recovery on a bound-only model");
+    for (int width : {32, 33}) {
+        std::vector<Entry> entries;
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < width; ++j)
+                entries.push_back({i, j, 1});
+        auto dense = make(width, {}, Vector(width), 2, entries, {1, 0}, 1, Vector(width, -1), Vector(width, 1));
+        auto config = request.resolved(dense);
+        check((config.penalty_growth == 2) == (width == 33) &&
+                  (config.inner_tolerance_update_interval == 3) == (width == 33),
+              "density boundary uses original matrix dimensions");
+    }
+    request.penalty_policy = Policy::manual;
+    request.check_interval = 4;
+    auto fast = request.resolved(eq);
+    check(fast.stop_check_interval == 4 && !fast.stalled_row_growth,
+          "inner policy respects a shorter restart clock and leaves penalties alone");
+    request.step_recovery = 0.4;
+    bool invalid = false;
+    try {
+        request.validate();
+    } catch (const std::invalid_argument&) {
+        invalid = true;
+    }
+    check(invalid, "reject conflicting manual tuning");
+
+    Settings controls;
+    controls.convergence_policy = Policy::automatic;
+    auto stop = controls.resolved(mixed);
+    check(stop.center_tolerance_floor && stop.original_coordinate_stop && stop.original_complementarity &&
+              !stop.multiplier_fit_sweeps && !stop.penalty_metric_anderson && !stop.short_row_spmv,
+          "stopping tests can be enabled independently");
+    controls.polish_policy = Policy::automatic;
+    controls.penalty_metric_anderson = controls.short_row_spmv = 1;
+    auto polish = controls.resolved(eq);
+    check(polish.feasibility_polish_sweeps == 8192 && polish.equality_face_polish_steps == 300 &&
+              !polish.equality_dual_projection_sweeps && !polish.original_complementarity &&
+              polish.penalty_metric_anderson && polish.short_row_spmv && !polish.warp_mass &&
+              !polish.fuse_short_row_dual && !polish.curvature_objective_scaling,
+          "the automatic policies preserve the reference CUDA reductions and equality fit");
+    check(polish.resolved(eq).feasibility_polish_sweeps == 8192 &&
+              polish.penalty_metric_anderson && polish.short_row_spmv &&
+              polish.convergence_policy == Policy::manual && polish.polish_policy == Policy::manual,
+          "expanded settings can be used without reapplying any policy");
+
+    constexpr int n = 5001;
+    auto fixed = make(n, {}, Vector(n), 1, {{0, n - 1, 1}}, {0}, 1, Vector(n), Vector(n, 1));
+    std::fill_n(fixed.upper.begin(), n / 2, 0);
+    controls.scaling_policy = Policy::automatic;
+    controls.penalty_policy = controls.inner_policy = Policy::automatic;
+    check(!controls.resolved(fixed).eliminate_fixed_variables, "the fixed-column gate rounds up");
+    fixed.upper[n / 2] = 0;
+    auto baseline = controls.resolved(fixed);
+    check(baseline.eliminate_fixed_variables && baseline.curvature_objective_scaling &&
+              baseline.scale_initial_penalty_by_rows && baseline.sigma_init == 60 && baseline.check_interval == 24 &&
+              baseline.equality_dual_projection_sweeps == 8192 && !baseline.equality_face_polish_steps &&
+              !baseline.equality_dual_polish_steps && baseline.scaling_policy == Policy::manual,
+          "mostly-fixed equality case uses the standard schedule");
+    controls.abs_tol = controls.rel_tol = 1e-6;
+    auto high = controls.resolved(fixed);
+    check(high.sigma_init == 180 && high.equality_dual_polish_steps == 30,
+          "high accuracy retains the stronger fixed-variable start and dual fit");
+    controls.sigma_init = 35;
+    controls.check_interval = 11;
+    auto custom = controls.resolved(fixed);
+    check(custom.sigma_init == 35 && custom.check_interval == 11, "keep explicit nondefault start and interval");
+    Settings legacy;
+    legacy.selective_tuning = 1;
+    check(legacy.resolved(fixed).sigma_init == 60, "legacy selection still applies at standard accuracy");
+    legacy.abs_tol = 1e-6;
+    check(!legacy.resolved(fixed).eliminate_fixed_variables, "legacy selection stays off at tighter tolerances");
+    fixed.upper = fixed.lower;
+    check(!controls.resolved(fixed).eliminate_fixed_variables, "all-fixed problems skip the reduction");
+}
+
+void test_row_windows() {
+    RowProgress row, second;
+    auto observe = [&](RowProgress& r, double penalty, double distance, bool batch, int pass,
+                       double dual = 0, int window = 2, int pass_window = 0) {
+        return r.floor(penalty, 2, distance, distance, 0, -1, false, 1, 0.01, dual, 10,
+                       window, 0.75, true, pass, pass_window, nullptr, batch, 10);
+    };
+    for (double initial : {6., 10.}) {
+        row = {};
+        observe(row, initial, -4, true, 1);
+        observe(row, initial, -4, true, 2);
+        check(observe(row, initial, -4, true, 3) == 10, "credited floor cannot exceed the cap");
+    }
+    row = {};
+    for (int i = 1; i <= 3; ++i) {
+        check(observe(row, 2, -4, i == 2, i) == 2, "ordinary window waits for batch");
+        if (i >= 2)
+            observe(second, 2, -4, i == 2, i);
+    }
+    check(observe(row, 2, -4, true, 4) == 4 && observe(second, 2, -4, true, 4) == 4,
+          "asynchronous row windows fire on the same batch");
+    for (int i = 1; i <= 4; ++i)
+        check(observe(row, 2, -4, false, i * 500, 0, 16, 500) == 2, "four-update minimum before bypass");
+    check(observe(row, 2, -4, false, 2500, 0, 16, 500) == 4,
+          "expensive subproblems can trigger between batches");
+    observe(row, 2, -4, true, 0);
+    observe(row, 2, -4, true, 1);
+    check(observe(row, 2, -4, true, 2, 100) == 2 && observe(row, 2, -4, true, 3) == 4,
+          "dual imbalance defers a mature floor without consuming it");
+    observe(row, 2, -4, false, 0);
+    observe(row, 2, -4, false, 1);
+    observe(row, 2, -4, false, 2);
+    check(observe(row, 2, -3, true, 3) == 2 && row.stall.age == 0, "25 percent progress resets the window");
+    observe(row, 2, -3, true, 4);
+    check(observe(row, 2, 3, true, 5) == 2 && row.stall.age == 0 && row.slack, "switch to slack resets history");
+    check(observe(row, 2, -0.5, true, 6) == 2 && !row.stall.reference, "feasibility cancels a pending floor");
+    check(!row.record_clear(true, -1) && !row.record_clear(false, 0) && row.record_clear(false, -1) &&
+              !row.record_clear(false, -1), "reactivation is counted once per clear");
+    PrimalTrend trend;
+    check(!trend.improving(10) && trend.improving(9) && !trend.improving(infinity) &&
+              trend.improving(9.01) && !trend.improving(10.1), "trend tolerates noise and ignores invalid values");
+    for (int k = 0; k < 4; ++k)
+        trend.improving(8);
+    check(!trend.improving(8), "a plateau releases the balance hold");
+    EqualityGrowth surge;
+    check(!surge.sample(80, 1, 3) && surge.sample(78, 2, 6) && !surge.sample(77, 2, 6) &&
+              !surge.sample(30, 5, 15), "a growth hold needs both surges and no material progress");
+    RowDecrease decrease{3, 0, 0};
+    auto lower = [&](double value, bool eligible) { return decrease.apply(value, 2, 2, 2, eligible); };
+    check(lower(8, true) == 8 && lower(8, false) == 8 && lower(8, true) == 8 && lower(8, true) == 4 &&
+              lower(4, true) == 4 && lower(4, true) == 3 && lower(10, true) == 10 && lower(10, true) == 10,
+          "decreases require consecutive eligibility, respect the initial penalty and spend finite credit");
+}
+
+void test_inner_controls() {
+    Cpu cpu;
+    Arena<Cpu> memory(cpu);
+    auto p = make(2, {{0, 0, 3}}, {0, 1}, 3, {{0, 0, 1}, {1, 1, -1}, {2, 0, 2}},
+                  {1, 1, -1}, 1, {-3, -3}, {3, 3});
+    Settings s;
+    s.consistent_dual_start = s.persist_primal_weight = 1;
+    s.step_expansion_cap = 4;
+    s.min_weight_epoch = 16;
+    InnerSolver<Cpu> inner(memory, p, 1, s);
+    Vector x{1.25, -0.5}, ax = p.A.multiply(x), lambda{0.1, -2, -1}, sigma{3, 0.5, 2};
+    auto start = [&](bool same) {
+        inner.start(x.data(), ax.data(), x.data(), lambda.data(), sigma.data(), p.c.data(), p.b.data(),
+                    p.lower.data(), p.upper.data(), 1, same);
+    };
+    inner.equilibrate(sigma.data());
+    start(false);
+    auto a = inner.data;
+    auto cur = inner.current;
+    for (int i = 0; i < a.m; ++i)
+        check(std::abs(cur.Bw[i] - a.rhs[i]) < 1e-12, "warm start satisfies the split equations");
+    for (int j = a.n; j < a.size; ++j) {
+        double gradient = cur.Hw[j] + a.cost[j] - cur.Bty[j];
+        check(std::abs(cur.w[j] - std::clamp(cur.w[j] - gradient, a.lower[j], a.upper[j])) < 1e-12,
+              "warm slack and residual gradients vanish under projection");
+    }
+    inner.host_control.weight = 3;
+    inner.host_control.step_factor = 2;
+    start(true);
+    check(inner.control->weight == 3 && inner.control->step_factor == 2, "stable scaling retains weight and step");
+    inner.control->epoch = 3;
+    cur.w[0] += 1;
+    cur.y[0] += 2;
+    inner.restart(cur);
+    check(!inner.control->epoch && inner.control->weight == 3 && inner.control->step_factor == 2,
+          "short epochs still restart without changing the weight");
+    inner.control->epoch = 16;
+    cur.w[0] += 1;
+    cur.y[0] += 2;
+    inner.restart(cur);
+    check(inner.control->weight != 3, "long epochs allow weight adjustment");
+    sigma[0] *= 2;
+    inner.equilibrate(sigma.data());
+    start(false);
+    check(inner.control->weight == s.initial_weight && inner.control->step_factor == 1,
+          "new penalty scaling discards old weight and step");
+
+    auto box = make(1, {}, {-1}, 0, {}, {}, 0, {-10}, {10});
+    InnerSolver<Cpu> scalar(memory, box, 1, s);
+    scalar.equilibrate(nullptr);
+    double zero = 0;
+    scalar.start(&zero, nullptr, &zero, nullptr, nullptr, box.c.data(), nullptr,
+                 box.lower.data(), box.upper.data(), 1);
+    scalar.control->step_factor = 4;
+    scalar.trial();
+    check(!scalar.control->accept && scalar.control->step_factor == 2 && scalar.current.w[0] == 0,
+          "expanded step still backtracks and leaves the iterate untouched");
+    scalar.control->weight = 12;
+    for (int i = 0; i < 8; ++i) {
+        scalar.trial();
+        check(scalar.control->step_factor <= 4, "recovery is capped");
+    }
+    check(scalar.control->step_factor == 4 && scalar.control->accepted == 8, "safe trials expand above one");
+    // Inject a failure after two launches of a longer queued batch.
+    scalar.control->accepted = scalar.host_control.accepted = 10;
+    int launched = 0;
+    auto trial = scalar.trial_graph;
+    scalar.trial_graph = [&] {
+        if (++launched == 3)
+            scalar.control->failed = 1;
+        trial();
+    };
+    Budget budget{Clock::now(), infinity, 7};
+    check(scalar.advance(1e-8, 1e-8, budget) == InnerStatus::error && launched == 7 &&
+              budget.passes == 7 && scalar.batches == 1 && !scalar.checks, "charge the entire failed batch");
+}
+
+void test_original_measurement() {
+    struct Counter : Cpu {
+        int downloads = 0;
+        void download(void* dst, const void* src, std::size_t bytes) {
+            ++downloads;
+            Cpu::download(dst, src, bytes);
+        }
+    } cpu;
+    double one = 1, zero = 0, multiplier = -1, inv = 1e-6;
+    int active = 1;
+    OuterPoint point{1, 1, 0, 1, &zero, &multiplier, &one, &zero, &zero, &zero, &zero, &zero, &one,
+                     &zero, &zero, &active};
+    OriginalCoordinates coords{&one, &inv, &one, &zero, &zero, &zero, &one, nullptr, nullptr, 1, 1, false};
+    Maxima<8> scaled;
+    Maxima<12> combined;
+    Residuals residuals;
+    auto measure = [&] { return measure_outer(cpu, point, coords, &scaled, &combined, residuals); };
+    check(measure().v[7] == 1 && cpu.downloads == 1, "default complementarity retains both coordinates");
+    coords.original_only = true;
+    check(measure().v[7] == inv && cpu.downloads == 2, "original complementarity uses the same download");
+    inv = 1e6;
+    point.equalities = 1;
+    check(measure().v[0] == 1 && residuals.primal == inv && cpu.downloads == 3,
+          "scaled and original feasibility share a single measurement");
+}
+
+void test_polish_pipeline(Backend backend) {
+    Settings s;
+    s.feasibility_polish_sweeps = 16;
+    s.restoration_refit_sweeps = 32;
+    s.polish_pass_fraction = 0.1;
+    s.joint_polish_steps = 16;
+    s.abs_tol = s.rel_tol = 1e-7;
+    auto p = make(1, {{0, 0, 2}}, {0}, 1, {{0, 0, 1}}, {1}, 1, {-2}, {2});
+    Budget budget{Clock::now(), infinity, 1000};
+    budget.full = &p;
+    Result stats;
+    Start trial{{0}, {0}};
+    auto stage = try_corrections(p, trial, s, budget, stats, nullptr, 0, false, false, true, true);
+    check(stage == EqualityAcceptance::restoration_refit && stats.restoration_refits == 1 &&
+              stats.restoration_fit_sweeps > 0 && stats.restoration_fit_sweeps <= 32 &&
+              evaluate(p, trial.x, trial.lambda).passes(s.abs_tol, s.rel_tol) && budget.transposes == 1,
+          "restoration refits the multiplier after moving x broke stationarity");
+    trial = {{0}, {0}};
+    Budget limited{Clock::now(), infinity, 5};
+    check(!restore_equalities(p, trial, s, limited, stats.feasibility_sweeps, stats.residuals) &&
+              limited.passes <= 5 && trial.x[0] == 0 && trial.lambda[0] == 0,
+          "insufficient refit budget preserves both components");
+    auto unreachable = make(1, {}, {0}, 1, {{0, 0, 1}}, {1}, 1, {0}, {0});
+    check(!restore_equalities(unreachable, trial, s, budget, stats.feasibility_sweeps, stats.residuals) &&
+              trial.x[0] == 0 && trial.lambda[0] == 0, "an unreachable equality cannot change the trial");
+    // A temporary different problem cannot poison the cached full transpose.
+    auto other = make(1, {}, {0}, 1, {{0, 0, 5}}, {1}, 1, {0}, {1});
+    check(budget.audit_transpose(other).values[0] == 5 && budget.audit_transpose(p).values[0] == 1,
+          "transpose cache follows the actual model");
+    std::int64_t iterations = 0;
+    Residuals checked;
+    check(polish_active_face(p, trial, s, budget, iterations, checked) && iterations == 2 &&
+              std::abs(trial.x[0] - 1) < 1e-7 && std::abs(trial.lambda[0] + 2) < 1e-7,
+          "symmetric indefinite correction recovers both variables");
+    auto mixed = make(3, {{0, 0, 2}, {1, 1, 3}}, {-2, 1, 0}, 3,
+                      {{0, 0, 1}, {0, 1, 1}, {1, 1, 1}, {2, 2, 1}}, {1, 0, 1}, 1,
+                      {-4, -4, 2}, {4, 4, 2});
+    trial = {{0.75, 0, 2}, {0, 0, -1}};
+    check(polish_active_face(mixed, trial, s, budget, iterations, checked) &&
+              evaluate(mixed, trial.x, trial.lambda).passes(s.abs_tol, s.rel_tol) &&
+              trial.x[2] == 2 && trial.lambda[1] < 0 && trial.lambda[2] == 0,
+          "joint face fit handles bounds, equality, active and slack inequalities");
+    auto wrong_sign = make(1, {}, {-1}, 1, {{0, 0, 1}}, {0}, 0, {-2}, {2});
+    trial = {{0}, {0}};
+    check(!polish_active_face(wrong_sign, trial, s, budget, iterations, checked) &&
+              trial.x[0] == 0 && trial.lambda[0] == 0, "no forbidden multiplier can make a joint fit succeed");
+
+    PolishSchedule schedule;
+    check(schedule.due(1, 8, true, true, false, 10) && !schedule.due(2, 7, true, true, false, 10) &&
+              schedule.due(3, 4, true, true, false, 10) && schedule.due(4, 0.5, false, true, true, 10) &&
+              !schedule.due(5, 0.5, false, true, true, 10), "backoff keeps progress and restoration opportunities");
+    Budget finite{Clock::now(), infinity, 100};
+    Result accounting;
+    {
+        PolishWindow window(finite, accounting, schedule.allowance(s, finite, accounting));
+        check(finite.pass_limit == 10, "share bounded by global work limit");
+        finite.passes = 9;
+    }
+    check(finite.pass_limit == 100 && accounting.polish_passes == 9 &&
+              schedule.allowance(s, finite, accounting) == 1, "unused polish credit survives");
+    accounting.kkt_passes = 20;
+    PolishSchedule retry{&accounting};
+    Budget remaining{Clock::now(), infinity, 80};
+    check(retry.allowance(s, remaining, Result{}) == 1, "a presolve retry cannot spend the credit twice");
+    Budget unbounded{Clock::now(), infinity, infinity};
+    unbounded.passes = 90;
+    check(schedule.allowance(s, unbounded, Result{}) == 10, "unlimited runs earn bounded correction credit");
+
+    auto fixed = make(2, {}, {0, 0}, 1, {{0, 0, 1}, {0, 1, 1}}, {1}, 1, {-1, 1}, {2, 1});
+    s.original_coordinate_stop = 1;
+    for (int eliminate : {0, 1}) {
+        s.eliminate_fixed_variables = eliminate;
+        auto result = solve(fixed, s, backend, {{0, 1}, {0}});
+        check(result.status == Status::stationary && result.audit_transposes == 1 &&
+                  result.x == Vector({0, 1}), "full-model check under both presolve paths");
+    }
+}
+
+void test_update_guards(Backend backend) {
+    Settings s;
+    s.anderson_residual_limit = 1;
+    Cpu cpu;
+    Arena<Cpu> memory(cpu);
+    Anderson<Cpu> aa(memory, 1, s);
+    const double sigma = 1;
+    AndersonMetric metric{0, 1, &sigma};
+    double a = 0, b = 2, c = 3, d = 10;
+    check(!aa.apply(&a, &b, 1, metric) && aa.apply(&b, &c, 1, metric) &&
+              !aa.apply(&c, &d, 1, metric) && aa.resets == 1 && !aa.have_last && !aa.count && d == 10,
+          "a growing multiplier residual clears Anderson without a penalty change");
+    auto p = make(1, {}, {0}, 1, {{0, 0, 1}}, {100}, 1, {-1e4}, {1e4});
+    s.center_abs = s.center_rel = 1e-12;
+    s.outer_limit = 5;
+    s.outer_trace_interval = 1;
+    s.tighten_on_center_move = 1;
+    s.inner_tolerance_update_interval = 2;
+    const auto rejected = solve(p, s, backend);
+    check(rejected.completed_outer_updates >= 2 && !rejected.center_moves && !rejected.inner_tolerance_updates &&
+              rejected.outer_trace.back().inner_abs == s.inner_abs, "rejected centers do not advance the clock");
+    s.center_abs = s.center_rel = 1e6;
+    const auto accepted = solve(p, s, backend);
+    check(accepted.inner_tolerance_updates == accepted.center_moves / 2 &&
+              accepted.outer_trace[1].tightened && !accepted.outer_trace[0].tightened,
+          "tighten after every two accepted centers");
+}
+
 void test_audit_updates(Backend backend) {
     RowProgress history;
     auto observe = [&](bool eligible, int pass, int window = 2, int pass_window = 0) {
@@ -532,10 +900,16 @@ void test_audit_updates(Backend backend) {
     s.stop_check_interval = 8;
     auto run = solve(slack, s, backend, {{0}, {-1}});
     check(run.status == Status::stationary && run.lambda[0] == 0 && run.slack_clears == 1 &&
-              run.equilibrations == 1 && !run.penalty_updates && run.outer_trace.size() == 5 &&
-              run.outer_trace.back().slack_clears == 1 && run.outer_trace.back().primal_weight_exit > 0 &&
+              run.equilibrations == 1 && !run.penalty_updates && run.outer_trace.size() == 4 &&
+              run.slack_clear_checks == 1 && run.outer_trace.back().cleared_this_update == 1 &&
+              run.outer_trace.back().passes + 1 == run.kkt_passes && run.outer_trace.back().primal_weight_exit > 0 &&
               run.outer_trace[0].inner_abs > 0 && run.outer_trace[0].accepted_this_update > 0 &&
-              run.anderson_steps == 0, "batched stale slack clear skips re-equilibration and records the event");
+              run.anderson_steps == 0, "batched slack clear verifies immediately without an extra inner solve");
+    s.kkt_pass_limit = run.kkt_passes - 1;
+    auto short_run = solve(slack, s, backend, {{0}, {-1}});
+    check(short_run.status == Status::pass_limit && short_run.slack_clears == 1 &&
+              short_run.slack_clear_checks == 0 && short_run.kkt_passes == s.kkt_pass_limit,
+          "a clear without verification budget is not an accepted solution");
     s.step_recovery = -1;
     bool rejected = false;
     try {
@@ -701,6 +1075,12 @@ int main(int argc, char** argv) {
         test_anderson_metric();
         test_adaptive_penalties(backend);
         test_joint_updates(backend);
+        test_row_windows();
+        test_control_policies();
+        test_inner_controls();
+        test_original_measurement();
+        test_polish_pipeline(backend);
+        test_update_guards(backend);
         test_audit_updates(backend);
         Settings s;
         s.abs_tol = s.rel_tol = 1e-8;

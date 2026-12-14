@@ -38,6 +38,61 @@ struct PenaltyStall {
     }
 };
 
+// Permit a small rebound during a descending four-update trend. A sustained
+// plateau must not freeze ordinary growth indefinitely. Missing observations
+// cannot replace a valid history entry.
+struct PrimalTrend {
+    double ratios[4]{};
+    int count = 0, next = 0;
+    bool improving(double ratio) {
+        if (!std::isfinite(ratio) || ratio < 0)
+            return false;
+        const double previous = ratios[(next + 3) % 4];
+        const double oldest = ratios[count == 4 ? next : 0];
+        const bool better = count && ratio <= 1.05 * previous && ratio < oldest;
+        ratios[next] = ratio;
+        next = (next + 1) % 4;
+        if (count < 4)
+            ++count;
+        return better;
+    }
+};
+
+// Compare like-spaced observations only. One hold lasts through the next
+// observation, and feasibility or lost stationarity cancels it immediately.
+struct EqualityGrowth {
+    double primal = 0, lambda = 0, sigma = 0;
+    bool held = false;
+    bool sample(double ratio, double multiplier, double penalty) {
+        held = primal > 1 && ratio > 1 && ratio >= 0.9 * primal && lambda > 0 &&
+               multiplier >= 1.5 * lambda && penalty >= 1.5 * sigma;
+        primal = ratio;
+        lambda = multiplier;
+        sigma = penalty;
+        return held;
+    }
+};
+
+// Optional row-local reversal. Only give back growth already received and
+// require a new, uninterrupted window before spending another reversal.
+struct RowDecrease {
+    double initial = 0;
+    int streak = 0, spent = 0;
+    PD_HD double apply(double before, double factor, int limit, int window, bool eligible) {
+        if (!initial)
+            initial = before;
+        if (!eligible || spent >= limit || before <= initial) {
+            streak = 0;
+            return before;
+        }
+        if (++streak < window)
+            return before;
+        streak = 0;
+        ++spent;
+        return maximum(initial, before / factor);
+    }
+};
+
 // Track the original row violation even when (17) gives the row a small
 // increase. A positive slack with a persistent negative multiplier is also
 // a row error. A change of sign starts a fresh observation window.
@@ -48,11 +103,17 @@ struct RowProgress {
     std::int64_t start_pass = 0;
     bool cleared = false;
 
+    PD_HD bool record_clear(bool clear, double multiplier) {
+        const bool reactivated = cleared && multiplier < 0;
+        cleared = clear || (cleared && !reactivated);
+        return reactivated;
+    }
+
     PD_HD double floor(double penalty, double factor, double distance, double image, double rhs,
                        double multiplier, bool equality, double primal_target, double comp_target,
                        double dual_ratio, double balance, int window, double fraction,
                        bool eligible = true, std::int64_t passes = 0, int pass_window = 0,
-                       bool* fired = nullptr) {
+                       bool* fired = nullptr, bool batch_due = true, double cap = infinity) {
         if (fired)
             *fired = false;
         bool excess = !equality && distance > 0;
@@ -64,7 +125,8 @@ struct RowProgress {
             double scale = maximum(1, maximum(absolute(image), absolute(rhs)));
             ratio = minimum(-multiplier, distance / scale) / comp_target;
         }
-        const bool due = stall.observe(ratio, window, fraction);
+        stall.observe(ratio, pass_window && window < 4 ? 4 : window, fraction);
+        const bool due = stall.age >= window && batch_due;
         if (stall.age == 0) {
             start_penalty = penalty;
             start_pass = passes;
@@ -79,7 +141,7 @@ struct RowProgress {
         // Credit every ordinary increase since this window started. Do not
         // compound a full extra factor on top of growth already received.
         stall = {};
-        return maximum(penalty, start_penalty * factor);
+        return minimum(cap, maximum(penalty, start_penalty * factor));
     }
 };
 

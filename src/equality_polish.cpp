@@ -196,15 +196,19 @@ bool fit_equality_face_multipliers(const Problem& p, const Vector& x, Vector& la
                            &checked) != EqualityAcceptance::none;
 }
 
+static bool project_multipliers(const Problem&, const Vector&, Vector&, const Settings&, Budget&,
+                                std::int64_t&, Residuals&, bool, double dual_cap = infinity, Result* shared = nullptr);
+
 // Correct a stalled primal point in a private copy. LSQR resolves coupled
 // rows that alternate projections can leave almost unchanged. After clipping,
 // damp changes near bounds, without permanently freezing those variables.
 bool restore_equalities(const Problem& p, Start& trial, const Settings& s, Budget& budget,
-                        std::int64_t& sweeps, Residuals& checked) {
+                        std::int64_t& sweeps, Residuals& checked, Result* stats) {
     const int limit = s.feasibility_polish_sweeps;
     if (!p.equalities || p.equalities != p.A.rows || !limit || !take_pass(budget))
         return false;
-    auto& x = trial.x;
+    Vector x = trial.x;
+    std::int64_t fit_used = 0;
     const auto atl = budget.audit_transpose(p).multiply(trial.lambda);
     auto ax = p.A.multiply(x);
     const auto initial = residuals_from_products(p, x, trial.lambda, ax, p.Q.multiply(x), atl);
@@ -237,20 +241,40 @@ bool restore_equalities(const Problem& p, Start& trial, const Settings& s, Budge
             x[j] = std::clamp(x[j] + weights[j] * step[j], p.lower[j], p.upper[j]);
         ax = p.A.multiply(x);
         auto candidate = residuals_from_products(p, x, trial.lambda, ax, p.Q.multiply(x), atl);
-        // Both the initial and current dual tolerances must pass. Keep lambda
-        // fixed throughout, including at eliminated columns of the full model.
+        // Both the initial and current dual tolerances must pass. Commit x
+        // only together with a verified multiplier vector.
         if (candidate.passes(s.abs_tol, s.rel_tol) && candidate.stationarity <= dual_target && !budget.expired()) {
+            trial.x.swap(x);
             checked = candidate;
             return true;
+        }
+        if (fit_used < s.restoration_refit_sweeps && std::isfinite(candidate.stationarity) &&
+            candidate.primal <= s.abs_tol + s.rel_tol * candidate.primal_scale &&
+            budget.passes + 3 <= budget.pass_limit && !budget.expired()) {
+            Settings fit = s;
+            fit.multiplier_fit_sweeps = s.restoration_refit_sweeps - int(fit_used);
+            const auto before = fit_used;
+            const bool success = project_multipliers(p, x, trial.lambda, fit, budget, fit_used,
+                                                      checked, true, dual_target);
+            if (stats) {
+                ++stats->restoration_refits;
+                stats->restoration_fit_sweeps += fit_used - before;
+            }
+            if (success) {
+                trial.x.swap(x);
+                return true;
+            }
         }
     }
     return false;
 }
 
 static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
-                                Budget& budget, std::int64_t& sweeps, Residuals& checked, bool active_fit) {
+                                Budget& budget, std::int64_t& sweeps, Residuals& checked, bool active_fit,
+                                double dual_cap, Result* shared) {
     const int limit = active_fit ? s.multiplier_fit_sweeps : s.equality_dual_projection_sweeps;
-    if (limit <= 0 || !p.A.rows || (!active_fit && p.equalities != p.A.rows) || !take_pass(budget))
+    if ((!limit && !(shared && s.repair_slack_multipliers)) || !p.A.rows ||
+        (!active_fit && p.equalities != p.A.rows) || !take_pass(budget))
         return false;
     const auto& at = budget.audit_transpose(p);
     const auto ax = p.A.multiply(x), qx = p.Q.multiply(x);
@@ -258,7 +282,7 @@ static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambd
     if (!std::isfinite(initial.stationarity) || !std::isfinite(initial.dual_scale) ||
         !std::isfinite(initial.primal) || initial.primal > s.abs_tol + s.rel_tol * initial.primal_scale)
         return false;
-    const double target = s.abs_tol + s.rel_tol * initial.dual_scale;
+    const double target = std::min(dual_cap, s.abs_tol + s.rel_tol * initial.dual_scale);
     const double margin = 0.99 * target;
     const double comp_target = s.abs_tol + s.rel_tol;
     auto slack = [&](int i) {
@@ -286,9 +310,18 @@ static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambd
     if (p.equalities < p.A.rows) {
         for (int i = p.equalities; i < p.A.rows; ++i)
             trial[i] = slack(i) > comp_target ? 0 : std::min(0.0, trial[i]);
-        if (trial != lambda && verify())
-            return true;
+        if (trial != lambda) {
+            if (shared && s.repair_slack_multipliers)
+                ++shared->slack_multiplier_repair_attempts;
+            if (verify()) {
+                if (shared && s.repair_slack_multipliers)
+                    shared->slack_multipliers_repaired = true;
+                return true;
+            }
+        }
     }
+    if (!limit || budget.passes + 2 > budget.pass_limit || budget.expired())
+        return false;
     // Equilibrate multiplier directions in the subspace visible to nonfixed variables.
     Vector row_factor(p.A.rows, 0);
     for (int i = 0; i < p.A.rows; ++i) {
@@ -383,8 +416,8 @@ bool project_equality_multipliers(const Problem& p, const Vector& x, Vector& lam
 }
 
 bool fit_active_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
-                            Budget& budget, std::int64_t& sweeps, Residuals& checked) {
-    return project_multipliers(p, x, lambda, s, budget, sweeps, checked, true);
+                            Budget& budget, std::int64_t& sweeps, Residuals& checked, Result* shared) {
+    return project_multipliers(p, x, lambda, s, budget, sweeps, checked, true, infinity, shared);
 }
 
 bool try_equality_face_start(const Problem& p, const Settings& s, Budget& budget, std::int64_t& iterations,

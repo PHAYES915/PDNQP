@@ -1,4 +1,5 @@
 #include "pdnqp/solver.hpp"
+#include "policies.hpp"
 #include "residuals.hpp"
 #include <algorithm>
 #include <cmath>
@@ -127,6 +128,32 @@ void Problem::validate() const {
     }
 }
 void Settings::validate() const {
+    for (const auto& field : policy_fields) {
+        Policy policy = this->*field.member;
+        require(policy == Policy::manual || policy == Policy::automatic, "invalid solver policy");
+    }
+    if (penalty_policy == Policy::automatic) {
+        const PenaltyTuning d;
+        require(!adaptive_penalties && !stalled_row_growth && !stall_eligibility && !original_feasibility_guard &&
+                    penalty_stall_window == d.penalty_stall_window && !uniform_penalty_growth &&
+                    penalty_growth == d.penalty_growth && !stalled_slack_clear && !row_penalty_shift_ratio,
+                "automatic penalty policy conflicts with explicit growth settings");
+    }
+    if (inner_policy == Policy::automatic)
+        require(!stop_check_interval && !step_recovery && inner_tolerance_update_interval == 1 &&
+                    !consistent_dual_start && !tighten_on_center_move && !feasibility_forcing_fraction,
+                "automatic inner policy conflicts with explicit step or tolerance settings");
+    if (scaling_policy == Policy::automatic)
+        require(!selective_tuning && !eliminate_fixed_variables && !curvature_objective_scaling,
+                "automatic scaling conflicts with explicit scaling or presolve settings");
+    if (convergence_policy == Policy::automatic)
+        require(!original_complementarity && !center_tolerance_floor && !original_coordinate_stop,
+                "automatic convergence conflicts with explicit stopping settings");
+    if (polish_policy == Policy::automatic)
+        require(!equality_dual_polish_steps && !equality_face_polish_steps && !equality_dual_projection_sweeps &&
+                    !multiplier_fit_sweeps && !multiplier_fit_stall_checks && !active_set_fit &&
+                    !repair_slack_multipliers && !feasibility_polish_sweeps,
+                "automatic polish conflicts with explicit fitting or restoration settings");
     auto positive = [](double x) {
         return std::isfinite(x) && x > 0;
     };
@@ -148,7 +175,8 @@ void Settings::validate() const {
     require(equality_face_polish_steps >= 0, "equality_face_polish_steps must be nonnegative");
     require(equality_dual_projection_sweeps >= 0, "equality_dual_projection_sweeps must be nonnegative");
     require(penalty_stall_window > 0, "penalty_stall_window must be positive");
-    for (int flag : {scaled_primal_mass, consistent_dual_start, persist_primal_weight, tighten_on_center_move,
+    for (int flag : {warp_mass, equality_growth_hold, scaled_primal_mass, consistent_dual_start, persist_primal_weight,
+                     tighten_on_center_move,
                      original_feasibility_guard, original_complementarity, balance_penalty_growth,
                      stalled_row_batch, stalled_slack_clear, stall_eligibility, active_set_fit})
         require(flag == 0 || flag == 1, "experimental switches must be 0 or 1");
@@ -160,6 +188,17 @@ void Settings::validate() const {
             "stall controls require stalled_row_growth");
     require(stalled_row_growth == 0 || (std::isfinite(stalled_row_growth) && stalled_row_growth > 1),
             "stalled_row_growth must be zero or a finite number above one");
+    require(positive(step_expansion_cap) && step_expansion_cap >= 1 &&
+                (anderson_residual_limit == 0 || positive(anderson_residual_limit)),
+            "invalid step expansion or Anderson residual limit");
+    require(restoration_refit_sweeps >= 0 && (!(equality_growth_hold || restoration_refit_sweeps) ||
+                                              feasibility_polish_sweeps),
+            "the equality growth guard and refitting require equality restoration");
+    require(penalty_decrease_budget >= 0 && (!penalty_decrease_budget || stalled_row_growth),
+            "penalty decreases require stalled row growth");
+    require(polish_pass_fraction >= 0 && polish_pass_fraction <= 1 && joint_polish_steps >= 0 &&
+                (!joint_polish_steps || polish_pass_fraction > 0),
+            "joint polishing requires a positive shared work fraction at most one");
     require(!adaptive_penalties || !stalled_row_growth, "choose one row recovery policy");
     require(multiplier_fit_sweeps >= 0 && outer_trace_interval >= 0,
             "multiplier_fit_sweeps and outer_trace_interval must be nonnegative");

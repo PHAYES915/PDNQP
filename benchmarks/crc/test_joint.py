@@ -1,16 +1,144 @@
 """Run from the project root with unittest discovery. No Slurm access."""
 import json
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
 
 import joint
 import audit_target
+import review_panels
 import joint_report
 from package_row_shift_gpu import freeze
 
 
 class JointTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("PDNQP_TEST_SOLVER"), "set PDNQP_TEST_SOLVER for native CPU integration")
+    def test_consolidated_controls(self):
+        exe = os.environ["PDNQP_TEST_SOLVER"]
+        def read(*args):
+            return dict(line.split("=", 1) for line in subprocess.check_output([exe, *args], text=True).splitlines())
+        public = read("--defaults")
+        expert = read("--expert-defaults")
+        policies = {name + "_policy" for name in
+                    ("penalty", "inner", "scaling", "convergence", "polish")}
+        self.assertEqual(len(public), 20)
+        self.assertEqual(len(expert), 90)
+        self.assertEqual({k for k in public if k not in expert}, policies)
+        for key in policies:
+            self.assertEqual(public[key], "manual")
+        for key in ("stalled_row_growth", "penalty_stall_window", "step_recovery", "stop_check_interval",
+                    "gamma_margin", "center_rate", "active_set_fit", "anderson_ridge", "warp_mass"):
+            self.assertIn(key, expert)
+            self.assertNotIn(key, public)
+        for key in public.keys() - policies:
+            self.assertEqual(public[key], expert[key])
+        configs = joint.ROOT / "benchmarks/configs"
+        controllers = {"row_penalty_shift_ratio", "stalled_row_growth", "stall_eligibility",
+                       "original_feasibility_guard", "penalty_stall_window", "uniform_penalty_growth",
+                       "penalty_growth", "stalled_slack_clear", "stop_check_interval", "step_recovery",
+                       "inner_tolerance_update_interval", "consistent_dual_start", "tighten_on_center_move",
+                       "feasibility_forcing_fraction"}
+        for name in audit_target.TARGETS + ("LEUVEN7", "A0NSDSDS"):
+            path, _, model = joint.model_for(joint.ROOT / "benchmark-data", name)
+            def expand(items, *options):
+                return read(path, "--effective-settings", *options, *[x for v in items for x in ("--set", v)])
+            self.assertEqual(expert, expand([]))
+            self.assertEqual(expert, expand([f"{k}={v}" for k, v in public.items()],
+                                            "--config", configs / "automatic-solver.cfg"))
+            for profile in ("standard", "high"):
+                cfg, flags = joint.settings(model, dict(problem=name, profile=profile, arm="candidate",
+                                                        phase="trace", interval=8))
+                base = ["--config", cfg] if cfg else []
+                tol = joint.PROFILES[profile][0]
+                limits = [f"abs_tol={tol}", f"rel_tol={tol}", "outer_trace_interval=8"]
+                expected = expand(flags + limits, *base)
+                legacy = [v for v in flags if v.split("=")[0] not in controllers]
+                self.assertEqual(expected, expand(legacy + limits, *base, "--config", configs / "automatic-controls.cfg"))
+                self.assertEqual(expected, expand(limits, "--config", configs / "automatic-solver.cfg"))
+                with tempfile.TemporaryDirectory() as folder:
+                    file = Path(folder) / "manual.cfg"
+                    file.write_text("".join(f"{k}={v}\n" for k, v in expected.items()))
+                    self.assertEqual(expected, expand([], "--config", file))
+        for values in (["inner_policy=unknown"], ["penalty_policy=auto", "stalled_row_growth=3"],
+                       ["step_recovery=0.2", "inner_policy=auto"], ["scaling_policy=auto", "selective_tuning=1"],
+                       ["convergence_policy=auto", "original_complementarity=1"],
+                       ["polish_policy=auto", "multiplier_fit_sweeps=1"]):
+            bad = subprocess.run([exe, path, "--effective-settings", *[x for v in values for x in ("--set", v)]],
+                                 capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+
+    def test_review_studies(self):
+        from collections import defaultdict
+        for p in review_panels.PANELS:
+            table = list(joint.schedule(p))
+            self.assertLessEqual(sum(t["time_limit"] for t in table), 600)
+            groups = defaultdict(list)
+            for row in table:
+                groups[row["problem"]].append(row)
+            for rows in groups.values():
+                self.assertEqual(len({(t["pass_cap"], t["time_limit"], t["profile"]) for t in rows}), 1)
+                arms = [t["arm"] for t in rows]
+                self.assertIn("candidate", arms)
+                if p.endswith("cadence"):
+                    self.assertEqual(arms, arms[::-1])
+                    self.assertEqual(set(arms), {"candidate", "cadence_16", "cadence_24", "cadence_32"})
+                    self.assertTrue(all(arms.count(a) == 2 and arm["interval"] == 0
+                                        for a, arm in zip(arms, rows)))
+                else:
+                    self.assertEqual(len(arms), len(set(arms)))
+                    self.assertTrue(all(t["interval"] > 0 for t in rows))
+            if p.endswith("siblings"):
+                self.assertEqual(len(groups), 25)
+                self.assertFalse(groups.keys() & review_panels.BASE.keys())
+            if p.endswith("high"):
+                self.assertEqual(len(groups), 7)
+                self.assertTrue(all(t["profile"] == "high" for t in table))
+
+    def test_cadence_and_algorithm_are_separable(self):
+        from scipy.sparse import csr_matrix
+        for name in review_panels.BASE:
+            _, _, model = joint.model_for(joint.ROOT / "benchmark-data", name)
+            table = [t for t in joint.schedule("review-core") if t["problem"] == name]
+            configs = {}
+            for t in table:
+                _, flags = joint.settings(model, t)
+                configs[t["arm"]] = dict(x.split("=", 1) for x in flags)
+                self.assertEqual(len(configs[t["arm"]]), len(flags))
+            self.assertEqual(configs["infrastructure"], dict(configs["previous"], stop_check_interval="8"))
+            frozen = next(t for t in audit_target.schedule() if t["problem"] == name and t["arm"] == "candidate")
+            _, flags = joint.settings(model, dict(frozen, interval=16))
+            self.assertEqual(configs["candidate"], dict(x.split("=", 1) for x in flags))
+            self.assertEqual(configs["no_polish"]["multiplier_fit_sweeps"], "0")
+            self.assertEqual(configs["no_polish"]["feasibility_polish_sweeps"], "0")
+        box = (None, None, csr_matrix((0, 2)), [], 0)
+        self.assertEqual(audit_target.branch(box), "bounds")
+        self.assertNotIn("feasibility_polish_sweeps=8192", audit_target.settings(box, {"arm": "candidate"}, []))
+
+    def test_new_arms_and_worker_inputs(self):
+        import tarfile
+        with tempfile.TemporaryDirectory() as folder:
+            freeze(Path(folder), "review-core")
+            package = next(Path(folder).glob("*.tgz"))
+            with tarfile.open(package) as f:
+                manifest = json.load(f.extractfile(package.stem + "/panels.json"))
+                self.assertEqual(manifest["review-core"], list(joint.schedule("review-core")))
+                self.assertTrue(all(package.stem + "/" + name in f.getnames() for name in
+                                    ("src/polish.hpp", "src/polish.cpp", "benchmarks/crc/review_panels.py",
+                                     "tests/cuda_spmv_tests.cu")))
+        for name, arm, k in (("CLEUVEN3", "column_mass", "scaled_primal_mass"),
+                             ("MPC3", "balance", "balance_penalty_growth"),
+                             ("NCVXQP8", "refit", "restoration_refit_sweeps"),
+                             ("QPNBLEND", "batch", "stalled_row_batch")):
+            _, _, model = joint.model_for(joint.ROOT / "benchmark-data", name)
+            t = next(t for panel in review_panels.PANELS for t in joint.schedule(panel)
+                     if t["problem"] == name and t["arm"] == arm)
+            def settings(a):
+                return dict(x.split("=", 1) for x in joint.settings(model, dict(t, arm=a))[1])
+            past, new = settings("candidate"), settings(arm)
+            self.assertEqual({key for key in past.keys() | new.keys() if past.get(key) != new.get(key)}, {k})
+
     def test_audit_target(self):
         rows = list(joint.schedule(audit_target.PANEL))
         self.assertEqual(len(rows), 52)

@@ -14,9 +14,11 @@ struct Budget {
     const Problem* full = nullptr;
     std::optional<SparseMatrix> audit_at{};
     std::int64_t transposes = 0;
+    const Problem* cached_model = nullptr;
     const SparseMatrix& audit_transpose(const Problem& p) {
-        if (!audit_at || full != &p) {
+        if (!audit_at || full != &p || cached_model != &p) {
             audit_at = p.A.transpose();
+            cached_model = &p;
             ++transposes;
         }
         return *audit_at;
@@ -67,7 +69,7 @@ template <class Backend> class InnerSolver {
     void restart(Point);
     void set_point(Point from, Point to);
     void materialize(const double* sigma);
-    template <class F> void for_scaling_rows(F operation);
+    template <class F> void for_scaling_rows(F operation, bool parallel = true, int count = -1);
     Backend& device;
     Settings settings;
     InnerData data{};
@@ -77,7 +79,7 @@ template <class Backend> class InnerSolver {
     double *reference_w, *reference_y, *warm_dual;
     TrialControl* control;
     TrialControl host_control{}; // Accepted/rejected counts at the last batch boundary.
-    std::int64_t restarts = 0;
+    std::int64_t restarts = 0, checks = 0, batches = 0;
     CheckControl* check;
     double last_abs_tol = -1, last_rel_tol = -1;
     CheckMetrics* metrics;

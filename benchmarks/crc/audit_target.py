@@ -34,25 +34,36 @@ def schedule():
                            time_limit=seconds, interval=8 if phase == "trace" else 0)
 
 
+def branch(model):
+    a, eq = model[2], model[4]
+    if not a.shape[0]:
+        return "bounds"
+    if eq == a.shape[0]:
+        return "equality"
+    if not eq:
+        return "inequality"
+    return "dense_mixed" if a.nnz > 32 * a.shape[0] else "sparse_mixed"
+
+
 def settings(model, trial, previous):
     if trial["arm"] == "previous":
         return previous
     # Structural choices only. The named diagnostic arms explicitly remove
     # one treatment or test the dense policy on an inequality-only control.
     flags = dict(x.split("=", 1) for x in previous)
-    a, eq = model[2], model[4]
+    policy = branch(model)
     flags.update(stall_eligibility=1, original_feasibility_guard=1, stop_check_interval=8)
-    if a.shape[0] == eq:
+    if policy == "equality":
         if trial["arm"] != "no_restore":
             flags.update(feasibility_polish_sweeps=8192)
-    else:
+    elif policy != "bounds":
         flags.update(original_complementarity=1, repair_slack_multipliers=1, active_set_fit=1)
-        if trial["arm"] == "aggressive" or (eq and a.nnz > 32 * a.shape[0]):
+        if trial["arm"] == "aggressive" or policy == "dense_mixed":
             flags.update(multiplier_fit_stall_checks=2, stalled_slack_clear=1,
                          uniform_penalty_growth=1, penalty_growth=2, step_recovery=0.05)
             if trial["arm"] != "early_tightening":
                 flags.update(inner_tolerance_update_interval=3)
-        elif eq:
+        elif policy == "sparse_mixed":
             flags.update(penalty_stall_window=32, consistent_dual_start=1, step_recovery=0.01,
                          feasibility_forcing_fraction=0.05, tighten_on_center_move=1)
             if trial["arm"] != "short_fit":

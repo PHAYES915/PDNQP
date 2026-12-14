@@ -23,7 +23,7 @@ template <class B> class Anderson {
   public:
     Anderson(Arena<B>& mem, int size, const Settings& s)
         : device(mem.device), size(size), capacity(s.anderson_memory), ridge(s.anderson_ridge),
-          max_gain(s.anderson_max_gain) {
+          max_gain(s.anderson_max_gain), limit(s.anderson_residual_limit) {
         if (!capacity)
             return;
         last_f = mem.make(size);
@@ -39,6 +39,7 @@ template <class B> class Anderson {
     void clear() {
         count = next = 0;
         have_last = false;
+        last_applied = false;
     }
     bool apply(const double* input, double* output, int first_inequality, AndersonMetric metric) {
         if (!capacity)
@@ -79,6 +80,15 @@ template <class B> class Anderson {
             rhs[i] = products[slot++].v[0];
         }
         double residual_sq = products[slot].v[0];
+        // Reuse the norm already downloaded for the gain bound. A residual
+        // increase after extrapolation invalidates the whole secant history.
+        if (limit && last_applied && (!std::isfinite(residual_sq) ||
+                                     std::sqrt(residual_sq) > limit * std::sqrt(last_residual_sq))) {
+            clear();
+            ++resets;
+            return false;
+        }
+        last_applied = false;
         if (!(scale > 0) || !std::isfinite(scale) || !std::isfinite(residual_sq))
             return false;
         // Scale-relative Tikhonov regularization stabilizes dependent differences.
@@ -122,6 +132,8 @@ template <class B> class Anderson {
             double trial = output[i] - step[i];
             output[i] = i < first_inequality ? trial : minimum(trial, 0);
         });
+        last_applied = true;
+        last_residual_sq = residual_sq;
         return true;
     }
     void dot(const double* a, const double* b, int slot) {
@@ -129,8 +141,9 @@ template <class B> class Anderson {
     }
     B& device;
     int size, capacity, count = 0, next = 0;
-    double ridge, max_gain;
-    bool have_last = false;
+    double ridge, max_gain, limit, last_residual_sq = 0;
+    bool have_last = false, last_applied = false;
+    std::int64_t resets = 0;
     double *last_f{}, *last_g{}, *residual{}, *correction{};
     std::vector<double*> delta_f, delta_g;
     Sums<1>* dots{};

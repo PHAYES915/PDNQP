@@ -5,7 +5,7 @@ option(PDNQP_CUDA "Build the NVIDIA GPU backend (CUDA Toolkit 12 or newer)" OFF)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(pdnqp src/problem.cpp src/scaling.cpp src/inner_solver.cpp src/outer_solver.cpp
-                  src/equality_polish.cpp)
+                   src/equality_polish.cpp src/polish.cpp)
 target_include_directories(pdnqp PUBLIC include PRIVATE src)
 if(PDNQP_CUDA)
     enable_language(CUDA)

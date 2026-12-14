@@ -4,19 +4,32 @@
 #include <stdexcept>
 
 namespace {
-void check_equilibration_graph(pdnqp::Arena<pdnqp::Cuda>& memory) {
+void check_equilibration_graph(pdnqp::Arena<pdnqp::Cuda>& memory, bool warp, bool column_mass) {
     // Exercise both the per-thread and per-warp Ruiz kernels. Capture with
     // one set of penalties, then compare replays with uncaptured sweeps.
     constexpr int n = 129;
-    std::vector<pdnqp::Entry> rows{{1, 0, 1}};
-    for (int j = 0; j < n; ++j)
-        rows.push_back({0, j, 1});
-    pdnqp::Problem p{pdnqp::SparseMatrix::from_entries(n, n, {}),
-                     pdnqp::SparseMatrix::from_entries(2, n, std::move(rows)),
-                     pdnqp::Vector(n), {1, 0}, pdnqp::Vector(n, -2), pdnqp::Vector(n, 2), 1};
-    pdnqp::InnerSolver<pdnqp::Cuda> inner(memory, p, 1, pdnqp::Settings{});
+    std::vector<pdnqp::Entry> rows, q;
+    for (int j = 0; j < n; ++j) {
+        rows.push_back({0, j, 1.0 / (j + 1)});
+        if (j) {
+            rows.push_back({j, 0, j * 0.1});
+            q.push_back({1, j, 0.001 * j});
+            if (j != 1)
+                q.push_back({j, 1, 0.001 * j});
+        }
+    }
+    pdnqp::Problem p{pdnqp::SparseMatrix::from_entries(n, n, std::move(q)),
+                     pdnqp::SparseMatrix::from_entries(n, n, std::move(rows)),
+                     pdnqp::Vector(n), pdnqp::Vector(n), pdnqp::Vector(n, -2), pdnqp::Vector(n, 2), 1};
+    pdnqp::Settings settings;
+    settings.warp_mass = warp;
+    settings.scaled_primal_mass = column_mass;
+    pdnqp::InnerSolver<pdnqp::Cuda> inner(memory, p, 1, settings);
+    pdnqp::Cpu cpu;
+    pdnqp::Arena<pdnqp::Cpu> host(cpu);
+    pdnqp::InnerSolver<pdnqp::Cpu> reference(host, p, 1, settings);
     auto& device = memory.device;
-    auto sigma = memory.put(pdnqp::Vector{1, 1});
+    auto sigma = memory.put(pdnqp::Vector(n, 1));
     inner.equilibrate(sigma);
     auto replay = device.capture([&] { inner.equilibrate(sigma); });
     const auto& a = inner.data;
@@ -28,14 +41,45 @@ void check_equilibration_graph(pdnqp::Arena<pdnqp::Cuda>& memory) {
     };
     auto previous = read_masses();
     for (auto values : {pdnqp::Vector{0.01, 10}, pdnqp::Vector{16, 0.25}}) {
+        values.resize(n, values[1]);
         device.upload(sigma, values.data(), values.size() * sizeof(double));
         replay();
         auto observed = read_masses();
         inner.equilibrate(sigma);
         if (observed == previous || observed != read_masses())
             throw std::runtime_error("captured Ruiz sweeps did not use the updated row penalties");
+        reference.equilibrate(values.data());
+        for (int i = 0; i < a.size + a.m; ++i) {
+            double expected = i < a.size ? reference.data.primal_mass[i] : reference.data.dual_mass[i - a.size];
+            if (!(std::abs(observed[i] - expected) <= 1e-11 * std::max(1.0, expected)))
+                throw std::runtime_error("wide CUDA mass differs from serial reference");
+        }
         previous = std::move(observed);
     }
+}
+
+void check_failed_batch(pdnqp::Arena<pdnqp::Cuda>& memory) {
+    using namespace pdnqp;
+    Problem p{SparseMatrix::from_entries(1, 1, {}), SparseMatrix::from_entries(0, 1, {}),
+              {-1}, {}, {-5}, {5}, 0};
+    InnerSolver<Cuda> inner(memory, p, 1, Settings{});
+    auto zero = memory.put(Vector{0}), cost = memory.put(p.c);
+    inner.equilibrate(nullptr);
+    inner.start(zero, nullptr, zero, nullptr, nullptr, cost, nullptr, memory.put(p.lower), memory.put(p.upper), 1);
+    auto state = inner.control;
+    inner.host_control.accepted = 10;
+    memory.device.each(1, [=] __device__(int) { state->accepted = 10; });
+    const auto graph = inner.trial_graph;
+    int launches = 0;
+    inner.trial_graph = [&] {
+        if (++launches == 3)
+            memory.device.each(1, [=] __device__(int) { state->failed = 1; });
+        graph();
+    };
+    Budget budget{Clock::now(), infinity, 7};
+    if (inner.advance(1e-8, 1e-8, budget) != InnerStatus::error || budget.passes != 7 ||
+        launches != 7 || inner.batches != 1 || inner.checks)
+        throw std::runtime_error("failed CUDA batch must charge all launches with a single control download");
 }
 
 void check_product(pdnqp::Arena<pdnqp::Cuda>& memory, int row_width) {
@@ -95,7 +139,10 @@ int main() {
         pdnqp::Arena<pdnqp::Cuda> memory(device);
         check_product(memory, 8);
         check_product(memory, 9);
-        check_equilibration_graph(memory);
+        check_equilibration_graph(memory, false, false);
+        check_equilibration_graph(memory, true, false);
+        check_equilibration_graph(memory, true, true);
+        check_failed_batch(memory);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

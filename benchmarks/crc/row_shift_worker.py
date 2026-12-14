@@ -7,13 +7,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+from review_panels import PANELS as REVIEW_PANELS
 from time import monotonic
 
 
 def main():
     panel = sys.argv[1] if len(sys.argv) == 2 else "paired"
     if panel not in ("paired", "followup", "kernels", "joint-smoke", "joint-trace",
-                     "joint-time", "joint-standard", "joint-high", "audit-target") or len(sys.argv) > 2:
+                     "joint-time", "joint-standard", "joint-high", "audit-target", *REVIEW_PANELS) or len(sys.argv) > 2:
         raise ValueError("Unknown GPU panel")
     # The CRC task launcher can block SIGCHLD. CMake's compiler probes rely on it.
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGCHLD})
@@ -53,7 +54,7 @@ def main():
     print("solver", hashlib.sha256(solver.read_bytes()).hexdigest(), flush=True)
     run("ctest", "--test-dir", build, "--output-on-failure", "--timeout", "60", timeout=190)
     runner = root / "benchmarks/crc" / ("row_shift_gpu.py" if panel == "paired" else "row_shift_followup.py")
-    if panel.startswith("joint-") or panel == "audit-target":
+    if panel.startswith("joint-") or panel == "audit-target" or panel in REVIEW_PANELS:
         runner = root / "benchmarks/crc/joint.py"
     run(sys.executable, "-u", runner, "run", "benchmark-data", out, "--solver", solver,
         "--backend", "cuda", "--panel", panel, timeout=720)
@@ -63,6 +64,8 @@ def main():
         run(sys.executable, root / "benchmarks/crc/joint_report.py", out, out / "analysis")
     if panel == "audit-target":
         run(sys.executable, root / "benchmarks/crc/audit_target.py", out)
+    if panel in REVIEW_PANELS:
+        run(sys.executable, root / "benchmarks/crc/review_panels.py", out)
     print((out / "summary.csv").read_text(), flush=True)
     print(f"VERIFIED {out.name} {monotonic()-start:.1f}s", flush=True)
 

@@ -89,4 +89,22 @@ struct OuterAndOriginalResiduals {
                  scaled.v[7], original.v[0], original.v[1], original.v[2], original.v[3]}};
     }
 };
+
+// The original-coordinate guards share the same reduction and exactly one
+// scalar download with the scaled KKT checks.
+template <class B>
+Maxima<8> measure_outer(B& device, const OuterPoint& point, const OriginalCoordinates& coordinates,
+                        Maxima<8>* scaled, Maxima<12>* combined, Residuals& reconstructed) {
+    const int size = std::max(point.rows, point.variables);
+    if (!combined) {
+        device.reduce(size, scaled, point);
+        return read_scalar(device, scaled);
+    }
+    device.reduce(size, combined, OuterAndOriginalResiduals{point, coordinates});
+    auto both = read_scalar(device, combined);
+    reconstructed = {both.v[8], both.v[10], both.v[9], both.v[11]};
+    Maxima<8> norms;
+    std::copy_n(both.v, 8, norms.v);
+    return norms;
+}
 } // namespace pdnqp

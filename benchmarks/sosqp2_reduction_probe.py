@@ -33,7 +33,7 @@ def warm_start_cli(temp):
     main = temp / "warm_start_cli.cpp"
     main.write_text(source)
     exe = temp / ("solve.exe" if os.name == "nt" else "solve")
-    core = ("problem.cpp", "scaling.cpp", "inner_solver.cpp", "outer_solver.cpp", "equality_polish.cpp")
+    core = ("problem.cpp", "scaling.cpp", "inner_solver.cpp", "outer_solver.cpp", "equality_polish.cpp", "polish.cpp")
     subprocess.run(["g++", "-std=c++17", "-O3", "-I" + str(ROOT / "include"), "-I" + str(ROOT / "src"),
                     *(ROOT / "src" / name for name in core), main, "-o", exe], check=True)
     return exe

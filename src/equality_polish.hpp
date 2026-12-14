@@ -65,7 +65,7 @@ bool project_equality_multipliers(const Problem&, const Vector& x, Vector& lambd
                                   Budget&, std::int64_t& sweeps, Residuals& checked);
 // Project at fixed x on the full problem, constraining inequality signs and slack.
 bool fit_active_multipliers(const Problem&, const Vector& x, Vector& lambda, const Settings&,
-                            Budget&, std::int64_t& sweeps, Residuals& checked);
+                            Budget&, std::int64_t& sweeps, Residuals& checked, Result* shared = nullptr);
 bool restore_equalities(const Problem&, Start& trial, const Settings&, Budget&,
-                        std::int64_t& sweeps, Residuals& checked);
+                        std::int64_t& sweeps, Residuals& checked, Result* stats = nullptr);
 } // namespace pdnqp

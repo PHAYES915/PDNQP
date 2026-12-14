@@ -4,6 +4,9 @@ This library seeks a first-order stationary point of a sparse, box-constrained q
 
 ## Build and run
 
+The [second solver review](benchmarks/crc/review_6913027.md) describes the optional correction pipeline,
+row-window fixes, CUDA mass reductions, and the CPU comparisons against the earlier settings.
+
 The CPU build requires a C++17 compiler and CMake 3.22 or later. Run these commands from the project root.
 
 ```sh
@@ -30,6 +33,7 @@ Choose the compute capability of the target device when building for another GPU
 | --- | --- |
 | [outer_solver.cpp](src/outer_solver.cpp) | Algorithm 3, multiplier and penalty updates, tolerance schedules, center acceptance, resource limits, and unscaling |
 | [equality_polish.cpp](src/equality_polish.cpp) | Optional original-coordinate audit and sparse LSQR correction for equality multipliers |
+| [polish.cpp](src/polish.cpp) | Shared correction schedule and optional joint active-face MINRES solve |
 | [inner_solver.cpp](src/inner_solver.cpp) | Algorithm 4, residual-consistent warm starts, inner Ruiz scaling, diagonal steps, trial acceptance, averages, stopping and restarts |
 | [cuda_kernels.cu](src/cuda_kernels.cu) and [execution.hpp](src/execution.hpp) | Device memory, reusable CSR descriptors, cuSPARSE SpMV, CUDA graph replay, parallel component updates and FP64 reductions |
 | [scaling.cpp](src/scaling.cpp) | Outer Ruiz sweeps, objective scaling, Lanczos estimate for `1/gamma`, and construction of the fixed inner Hessian and constraint patterns |
@@ -39,6 +43,39 @@ Choose the compute capability of the target device when building for another GPU
 The CPU and CUDA builds compile the same inner and outer algorithms. Each inner trial evaluates one product with each of `H`, `B`, and `Bᵀ`. The solver reuses these products for the componentwise absolute interaction sums in (31) and the averaged KKT residuals. CUDA graphs handle the trial and its accept/reject decision, the current-versus-average stopping check, and the restart from either candidate. The restart graphs compute (26)–(27) on the device. The host reads small control records at check boundaries. Sparse structures and vector addresses persist across outer iterations. Penalty changes trigger rescaling of the stored numerical values. Applying `H` and `B` separately keeps the penalty-weighted normal matrix implicit.
 
 ## Configuration and reproduction choices
+
+### Everyday settings
+
+`--defaults` lists 20 settings. The five policies default to `manual`, so a run without flags keeps the numerical defaults from Appendix A, Table 3. `--expert-defaults` exports all 90 numeric fields. Existing configuration files and named C++ field access still work. Rebuild C++ clients because the layout of `Settings` changed.
+
+| Purpose | Settings |
+| --- | --- |
+| Accuracy and certificates | `abs_tol`, `rel_tol`, `certificate_tol`, `convergence_policy` |
+| Work and diagnostics | `time_limit`, `kkt_pass_limit`, `outer_limit`, `inner_limit`, `outer_trace_interval` |
+| Row penalties and inner steps | `penalty_policy`, `sigma_init`, `penalty_cap`, `inner_policy` |
+| Scaling and curvature | `scaling_policy`, `ruiz_sweeps`, `certified_proximal_shift` |
+| Final corrections | `polish_policy` |
+| Acceleration and CUDA | `anderson_memory`, `penalty_metric_anderson`, `short_row_spmv` |
+
+Use [automatic-solver.cfg](benchmarks/configs/automatic-solver.cfg) to reproduce the [audited candidate](benchmarks/crc/audit_target.py). It enables the five policies, the penalty-weighted Anderson metric and short-row CUDA products. The last two switches remain independent. The original [automatic-controls.cfg](benchmarks/configs/automatic-controls.cfg) still enables only the penalty and inner policies.
+
+```sh
+./build/pdnqp-solve benchmark-data/MPC3.qp --backend cpu --config benchmarks/configs/automatic-solver.cfg
+./build/pdnqp-solve benchmark-data/MPC3.qp --config benchmarks/configs/automatic-solver.cfg --set abs_tol=1e-6 --set rel_tol=1e-6 --effective-settings > resolved.cfg
+./build/pdnqp-solve benchmark-data/MPC3.qp --backend cpu --config resolved.cfg
+```
+
+Policies use the original matrix before elimination or scaling. The high-accuracy schedule applies when both requested tolerances are at most `1e-6`. Standard accuracy uses `1e-4` for both. A nondefault value for a field that a policy sets directly triggers a configuration error. To customize that field, edit the exported `resolved.cfg`. This export requires no solve or CUDA initialization.
+
+| Policy set to `auto` | Automatic behavior |
+| --- | --- |
+| `scaling_policy` | Include Hessian curvature in objective scaling when at least 95% of rows are equalities. Eliminate fixed variables on equality-only models with at least 5,000 variables when at least half, but fewer than all, are fixed. |
+| `convergence_policy` | Floor the center threshold at the requested tolerance, require original-coordinate KKT checks and check original complementarity when inequalities exist. |
+| `polish_policy` | Fit multipliers for up to 32 sweeps, or 256 on sparse mixed models. Use active-set fitting and slack repair for inequalities. Dense mixed models use two stall checks. Equality-only problems get up to 8,192 feasibility sweeps. At 95% or more equalities, use 300 face steps or 8,192 projection sweeps for the mostly fixed case. High accuracy adds 30 dual polish steps. |
+
+When automatic scaling selects fixed-variable elimination, automatic penalties scale the starting penalty by row count and use `sigma_init=60` at standard accuracy or `180` at high accuracy. The automatic inner policy then uses `check_interval=24`. Nondefault values of `sigma_init` and `check_interval` take precedence. The legacy `selective_tuning` switch retains its standard-accuracy rule.
+
+### Detailed tuning and experiments
 
 The solver checks the starting primal point and projected multipliers before the first inner QP. A candidate must pass the original-model feasibility, stationarity and inequality complementarity checks within the work budget. A verified zero start can therefore return with zero outer updates. The JSON counters `completed_outer_updates` and `inner_continuations` distinguish completed subproblems from calls that resumed an unfinished inner solve.
 
@@ -94,9 +131,32 @@ pdnqp-solve benchmark-data/SOSQP2.qp --backend cpu --config benchmarks/configs/r
 pdnqp-solve benchmark-data/SOSQP2.qp --backend cpu --config benchmarks/configs/row-shift-equalities.cfg --set abs_tol=1e-6 --set rel_tol=1e-6 --set equality_dual_polish_steps=30 --set equality_dual_projection_sweeps=32 --set kkt_pass_limit=450000
 ```
 
-The settings in Appendix A, Table 3 are the defaults in `pdnqp::Settings`. The CLI can export a complete editable configuration and override individual values for a run.
+### Penalty and inner solver policies
+
+Use [automatic-controls.cfg](benchmarks/configs/automatic-controls.cfg) to select both policies, or choose each independently.
 
 ```sh
+./build/pdnqp-solve benchmark-data/MPC3.qp --config benchmarks/configs/automatic-controls.cfg --backend cpu
+./build/pdnqp-solve benchmark-data/MPC3.qp --set inner_policy=auto --effective-settings > resolved.cfg
+```
+
+In C++, set `s.penalty_policy = pdnqp::Policy::automatic` and/or `s.inner_policy = pdnqp::Policy::automatic`. Call `s.resolved(problem)` for a replayable copy. Resolution uses the original matrix before elimination or scaling. It does not modify the request or choose settings by model name.
+
+| Structure | Automatic row penalties | Automatic inner solver |
+| --- | --- | --- |
+| Equalities only | Uniform eligible growth, 16-update stall window | Standard steps and tightening |
+| Mixed, more than 32 nonzeros per row on average | Uniform growth by 2, 16-update window, clear stale slack | 5% step recovery, tighten every third update |
+| Other mixed | 32-update window, proportional growth unless at least 95% of rows are equalities | Consistent dual start, 1% recovery, 5% feasibility forcing, tighten on center moves |
+| Inequalities only | Proportional growth, 16-update window | Standard steps and tightening |
+
+Automatic penalties use a row-specific shift floor, an original-coordinate feasibility guard and a credited factor of two for eligible stalled rows. Bound-only models skip row recovery. Automatic inner checks occur every eight accepted steps or at the existing restart interval if shorter. Neither selector enables polishing, objective scaling or a CUDA kernel variant. Keep those separate when reproducing earlier benchmark configurations.
+
+### Checking reproducibility
+
+The [CPU comparison](benchmarks/crc/check_consolidation.py) accepts a previous executable that supports `--expert-defaults` and `--effective-settings`. It compares all 107 models at both tolerances with the original candidate flags and the compact configuration. The default limit is 1,500 KKT passes per trial. Add `--legacy` to include both original CPU screens with their original settings and limits. The check requires identical effective settings, solution files, non-timing metrics and sampled traces. A wall-clock cutoff invalidates the comparison. Reaching the same work limit in both builds counts as a match, even when the model remains unsolved.
+
+```sh
+python benchmarks/crc/check_consolidation.py ./previous/pdnqp-solve ./build/pdnqp-solve comparison.csv --legacy
 ./build/pdnqp-solve --defaults > baseline.cfg
 ./build/pdnqp-solve examples/HS44.qp --config baseline.cfg --set abs_tol=1e-6 --set rel_tol=1e-6
 ```

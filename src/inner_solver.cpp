@@ -99,23 +99,38 @@ InnerSolver<B>::InnerSolver(Arena<B>& mem, const Problem& p, double shift, const
     movement = mem.template make<Sums<2>>(1);
 }
 
-template <class B> template <class F> void InnerSolver<B>::for_scaling_rows(F operation) {
+// Keep extended device lambdas outside if constexpr for NVCC's Windows host
+// frontend. The same row partition is reused by every captured sweep.
+#ifdef __CUDACC__
+template <class F>
+void dispatch_scaling_rows(Cuda& device, InnerData a, int size, const int* rows, int count, F operation) {
+    device.each(size, [=] __device__(int i) {
+        if (!long_scaling_row(a.H.offsets, a.Bt.offsets, a.B.offsets, a.m, i))
+            operation(i, 0, 1);
+    });
+    device.each_warp(count, [=] __device__(int j, int lane) {
+        if (rows[j] < size)
+            operation(rows[j], lane, 32);
+    });
+}
+#endif
+
+template <class B> template <class F> void InnerSolver<B>::for_scaling_rows(F operation, bool parallel, int count) {
     const auto a = data;
+    const int size = count < 0 ? a.size : count;
+    if (!size)
+        return;
 #ifdef __CUDACC__
     if constexpr (std::is_same_v<B, Cuda>) {
-        if (long_row_count) {
-            device.each(a.size, [=] __device__(int i) {
-                if (!long_scaling_row(a.H.offsets, a.Bt.offsets, a.B.offsets, a.m, i))
-                    operation(i, 0, 1);
-            });
-            const auto rows = long_rows;
-            device.each_warp(long_row_count,
-                             [=] __device__(int j, int lane) { operation(rows[j], lane, 32); });
+        if (parallel && long_row_count) {
+            dispatch_scaling_rows(device, a, size, long_rows, long_row_count, operation);
             return;
         }
     }
+#else
+    (void)parallel;
 #endif
-    device.each(a.size, [=] PD_HD(int i) { operation(i, 0, 1); });
+    device.each(size, [=] PD_HD(int i) { operation(i, 0, 1); });
 }
 
 template <class B> void InnerSolver<B>::materialize(const double* sigma) {
@@ -159,8 +174,7 @@ template <class B> void InnerSolver<B>::equilibrate(const double* sigma) {
             }
 #ifdef __CUDA_ARCH__
             if (stride == 32) {
-                // Maxima can be reduced in any order. The mass sums below
-                // still traverse entries in CSR order.
+                // Maxima can be reduced in any order.
                 for (int step = 16; step > 0; step /= 2) {
                     column_norm = maximum(column_norm, __shfl_down_sync(0xffffffffu, column_norm, step));
                     row_norm = maximum(row_norm, __shfl_down_sync(0xffffffffu, row_norm, step));
@@ -183,25 +197,42 @@ template <class B> void InnerSolver<B>::equilibrate(const double* sigma) {
     materialize(sigma);
     // Section 3.3.5, (28a,b). H is symmetric so its CSR row is also its column.
     const bool weighted_mass = !settings.scaled_primal_mass;
-    device.each(a.size, [=] PD_HD(int i) {
+    for_scaling_rows([=] PD_HD(int i, int lane, int stride) {
         double h_norm = 0, b_norm = 0, weighted = 0;
-        for (int k = a.H.offsets[i]; k < a.H.offsets[i + 1]; ++k)
+        for (auto k = std::int64_t(a.H.offsets[i]) + lane; k < a.H.offsets[i + 1]; k += stride)
             h_norm += absolute(a.H.values[k]);
-        for (int k = a.Bt.offsets[i]; k < a.Bt.offsets[i + 1]; ++k) {
+        for (auto k = std::int64_t(a.Bt.offsets[i]) + lane; k < a.Bt.offsets[i + 1]; k += stride) {
             double v = a.Bt.values[k];
             b_norm += absolute(v);
             if (weighted_mass && i < a.residual)
                 weighted += sigma[a.Bt.indices[k]] * v * v;
         }
-        double mass = h_norm + maximum(b_norm, sqrt(weighted));
-        a.primal_mass[i] = mass > 0 ? mass : 1;
-    });
-    device.each(a.m, [=] PD_HD(int i) {
+#ifdef __CUDA_ARCH__
+        if (stride == 32) {
+            auto sums = gpu::warp_reduce(Sums<3>{{h_norm, b_norm, weighted}});
+            h_norm = sums.v[0];
+            b_norm = sums.v[1];
+            weighted = sums.v[2];
+        }
+#endif
+        if (lane == 0) {
+            double mass = h_norm + maximum(b_norm, sqrt(weighted));
+            a.primal_mass[i] = mass > 0 ? mass : 1;
+        }
+    }, settings.warp_mass);
+    // The dual rows read arbitrary primal entries. Keep a kernel boundary
+    // between the two reductions, including during CUDA graph replay.
+    for_scaling_rows([=] PD_HD(int i, int lane, int stride) {
         double mass = 0;
-        for (int k = a.B.offsets[i]; k < a.B.offsets[i + 1]; ++k)
+        for (auto k = std::int64_t(a.B.offsets[i]) + lane; k < a.B.offsets[i + 1]; k += stride)
             mass += square(a.B.values[k]) / a.primal_mass[a.B.indices[k]];
-        a.dual_mass[i] = mass > 0 ? mass : 1;
-    });
+#ifdef __CUDA_ARCH__
+        if (stride == 32)
+            mass = gpu::warp_reduce(Sums<1>{{mass}}).v[0];
+#endif
+        if (lane == 0)
+            a.dual_mass[i] = mass > 0 ? mass : 1;
+    }, settings.warp_mass, a.m);
 }
 
 template <class B>
@@ -249,7 +280,9 @@ void InnerSolver<B>::start(const double* x, const double* ax, const double* cent
     device.multiply(a.Bt, p.y, p.Bty);
     const double weight = settings.persist_primal_weight && same_scaling && host_control.weight > 0 &&
                           std::isfinite(host_control.weight) ? host_control.weight : settings.initial_weight;
-    TrialControl initial{weight, 1, 1, 0, 0, 0, 0, 0, 0};
+    const double factor = settings.step_expansion_cap > 1 && same_scaling && host_control.step_factor > 0
+                              ? std::min(settings.step_expansion_cap, host_control.step_factor) : 1;
+    TrialControl initial{weight, factor, 1, 0, 0, 0, 0, 0, 0};
     host_control = initial;
     if (!trial_graph) {
         trial_graph = device.capture([this] { trial(); });
@@ -289,6 +322,7 @@ template <class B> void InnerSolver<B>::trial() {
     double safety = settings.step_safety, shrink = settings.step_shrink;
     int rejection_limit = settings.rejection_limit;
     double recovery = settings.step_recovery;
+    const double expansion = settings.step_expansion_cap;
     // PDQP.jl solver_gpu.jl primal and dual kernels, with (29)-(30) replacing
     // the scalar steps. Cached products make (31) cost no additional SpMV.
     device.each(a.size, [=] PD_HD(int i) {
@@ -344,7 +378,13 @@ template <class B> void InnerSolver<B>::trial() {
         }
         state->accept = 1;
         // Only the next trial uses this larger step. It must still pass (31).
-        if (recovery && state->step_factor < 1 && movement_energy > 2 * terms->v[1])
+        if (expansion > 1 && movement_energy > 1.1 * terms->v[1] && state->step_factor < expansion) {
+            // Diminishing growth limited by the observed margin. No extra
+            // device read. Restarting never exempts the next trial from (31).
+            const double rate = 1 + pow(2.0 + state->accepted, -0.6);
+            const double allowed = terms->v[1] > 0 ? movement_energy / (1.1 * terms->v[1]) : rate;
+            state->step_factor = minimum(expansion, state->step_factor * minimum(rate, allowed));
+        } else if (recovery && state->step_factor < 1 && movement_energy > 2 * terms->v[1])
             state->step_factor = minimum(1, state->step_factor * (1 + recovery));
         state->average_weight = 2.0 / (state->epoch + 2);
         ++state->accepted;
@@ -440,6 +480,7 @@ template <class B> void InnerSolver<B>::restart(Point chosen) {
     auto state = control;
     double smoothing = settings.weight_smoothing;
     const int min_epoch = settings.min_weight_epoch;
+    const bool carry_step = settings.step_expansion_cap > 1;
     device.each(1, [=] PD_HD(int) {
         // Section 3.3.4, (26)-(27). Logs of squared distances avoid a ratio overflow.
         double primal = length->v[0], dual = length->v[1];
@@ -448,7 +489,8 @@ template <class B> void InnerSolver<B>::restart(Point chosen) {
             state->weight = exp(smoothing * log_ratio + (1 - smoothing) * log(state->weight));
         }
         state->epoch = 0;
-        state->step_factor = 1;
+        if (!carry_step)
+            state->step_factor = 1;
     });
     if (chosen.w != current.w)
         set_point(chosen, current);
@@ -493,6 +535,7 @@ template <class B> InnerStatus InnerSolver<B>::advance(double abs_tol, double re
         for (int j = 0; j < batch; ++j)
             trial_graph();
         budget.passes += batch;
+        ++batches;
         ctl = read_scalar(device, control);
         budget.accepted += ctl.accepted - before.accepted;
         budget.rejected += ctl.rejected - before.rejected;
@@ -512,6 +555,7 @@ template <class B> InnerStatus InnerSolver<B>::advance(double abs_tol, double re
             stop_graph();
         else
             continue;
+        ++checks;
         auto decision = read_scalar(device, check);
         if (decision.action == CheckAction::error)
             return InnerStatus::error;

@@ -27,17 +27,17 @@ def build(directory=BUILD):
     outer = (SOURCE / "outer_solver.cpp").read_text()
     hooks = {
         '#include "outer_residuals.hpp"': '#include "outer_residuals.hpp"\n#include "outer_iteration_trace.hpp"\n#include <cstdio>',
-        '    EqualityStall stall;': '    EqualityStall stall;\n    OuterIterationTrace trace;',
+        '    EqualityStall stall;': '    EqualityStall stall;\n    OuterIterationTrace diagnostic;',
         '        if (new_problem) {':
-            '        if (!new_problem) ++trace.continuations;\n        if (new_problem) {\n            ++trace.starts;',
+            '        if (!new_problem) ++diagnostic.continuations;\n        if (new_problem) {\n            ++diagnostic.starts;',
         '        if (norms.v[7] <= complementarity_target) {':
-            '''        trace.observe(point, original, scaled.column, scaled.row, scale, sigma, reconstructed,
+            '''        diagnostic.observe(point, original, scaled.column, scaled.row, scale, sigma, reconstructed,
                       kkt, norms, s, center_abs, center_rel, inner_abs, inner_rel, feasibility_floor,
                       old_residual, have_previous_update, call + 1, budget);
         if (norms.v[7] <= complementarity_target) {''',
         '        const bool track_rows =':
-            '''        const bool grow_original_rows = trace.mode == "grow-violated-rows" && reconstructed.primal > original_target;
-        if (trace.mode == "original-penalty-gate" || grow_original_rows)
+            '''        const bool grow_original_rows = diagnostic.mode == "grow-violated-rows" && reconstructed.primal > original_target;
+        if (diagnostic.mode == "original-penalty-gate" || grow_original_rows)
             raise_penalties = have_previous_update && m > 0 && worst > 0 &&
                 (!primal_feasible || reconstructed.primal > original_target);
         const bool track_rows =''',
@@ -53,11 +53,11 @@ def build(directory=BUILD):
                     sigma[i] = minimum(cap, before * increase);
                 }''',
         '        have_previous_update = true;':
-            '        trace.penalty_changes += penalties_changed;\n        have_previous_update = true;',
-        '        if (moved_center) {': '        if (moved_center) {\n            ++trace.center_moves;',
+            '        diagnostic.penalty_changes += penalties_changed;\n        have_previous_update = true;',
+        '        if (moved_center) {': '        if (moved_center) {\n            ++diagnostic.center_moves;',
         '    result.inner_iterations = budget.accepted;':
-            '''    std::fprintf(stderr, "COUNTS %d %d %d %d %d\\n", trace.starts, trace.continuations,
-                 trace.completed, trace.center_moves, trace.penalty_changes);
+            '''    std::fprintf(stderr, "COUNTS %d %d %d %d %d\\n", diagnostic.starts, diagnostic.continuations,
+                 diagnostic.completed, diagnostic.center_moves, diagnostic.penalty_changes);
     result.inner_iterations = budget.accepted;''',
     }
     for old, new in hooks.items():
@@ -69,7 +69,8 @@ def build(directory=BUILD):
     binary = directory / ("outer-probe.exe" if os.name == "nt" else "outer-probe")
     cmd = ["g++", "-std=c++17", "-O3", "-I" + str(SOURCE), "-I" + str(ROOT / "include"),
            "-I" + str(ROOT / "benchmarks"), SOURCE / "problem.cpp", SOURCE / "scaling.cpp",
-           SOURCE / "inner_solver.cpp", copy, SOURCE / "equality_polish.cpp", SOURCE / "main.cpp", "-o", binary]
+           SOURCE / "inner_solver.cpp", copy, SOURCE / "equality_polish.cpp", SOURCE / "polish.cpp",
+           SOURCE / "main.cpp", "-o", binary]
     subprocess.run(cmd, check=True)
     return binary
 

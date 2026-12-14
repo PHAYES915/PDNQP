@@ -14,6 +14,7 @@ from time import monotonic
 
 import numpy as np
 import audit_target
+import review_panels
 from row_shift_gpu import ROOT, digest, gpu_inventory, model_for, options, probe
 from row_shift_followup import audit
 from models import manifest
@@ -52,6 +53,9 @@ LOCAL = ("cpu-standard", "cpu-high", "cpu-trace", "cpu-transfer", "cpu-extended"
 
 
 def schedule(panel):
+    if panel in review_panels.PANELS + review_panels.LOCAL:
+        yield from review_panels.schedule(panel)
+        return
     if panel == audit_target.PANEL:
         yield from audit_target.schedule()
         return
@@ -114,6 +118,8 @@ def settings(model, trial):
         config, flags = options(model, dict(trial, arm="projection-row-shift-metric"))
     arm = "joint" if "phase" in trial else trial["arm"]
     flags = flags + ARMS[arm] + ["outer_trace_interval=" + str(trial["interval"])]
+    if "study" in trial:
+        return config, review_panels.settings(model, trial, flags)
     return config, audit_target.settings(model, trial, flags) if "phase" in trial else flags
 
 
@@ -148,6 +154,13 @@ def trace_rows(blob, row):
                 raise ValueError(f"Invalid trace counter {key}")
         if row["status"] != "numerical_error" and not all(math.isfinite(float(x)) and float(x) >= 0 for x in rec.values()):
             raise ValueError("Nonfinite sample")
+        if "study" in row:
+            for name, total in (("boosted_this_update", "boosted_rows"), ("cleared_this_update", "slack_clears"),
+                                ("decreased_this_update", "penalty_decreases")):
+                if not 0 <= int(rec[name]) <= row[total]:
+                    raise ValueError(f"Invalid event count {name}")
+            if rec["anderson_applied"] == "1" and (rec["penalties_changed"] == "1" or int(rec["cleared_this_update"])):
+                raise ValueError("Anderson applied after the map changed")
         prev = rec
     return records
 
@@ -164,6 +177,9 @@ def trial_group(task):
         expected = dict(**trial, index=i, model_sha256=sha, config_sha256=digest(config) if config else None,
                         settings=flags, paper_status=paper[trial["profile"] + "_status"],
                         paper_seconds=float(paper[trial["profile"] + "_seconds"]))
+        if "study" in trial:
+            objective = paper[trial["profile"] + "_objective"]
+            expected.update(branch=audit_target.branch(model), paper_objective=float(objective) if objective else None)
         point_file = out / f"point-{i:03}.json.gz"
         samples = out / f"trace-{i:03}.csv.gz"
         if saved is None:
@@ -189,6 +205,17 @@ def trial_group(task):
             raise ValueError("Invalid work or elapsed time")
         if row["completed_outer_updates"] + row["inner_continuations"] > row["outer_calls"] + 1:
             raise ValueError("Invalid outer counters")
+        if "study" in trial:
+            opts = dict(x.split("=", 1) for x in flags)
+            fraction = float(opts.get("polish_pass_fraction", 0))
+            if fraction and row["polish_passes"] > math.floor(fraction * trial["pass_cap"]):
+                raise ValueError("Shared correction allowance exceeded")
+            if row["inner_checks"] > row["inner_batches"] or row["inner_batches"] > row["kkt_passes"]:
+                raise ValueError("Invalid inner work counts")
+            costs = sum(row[k] for k in ("host_fit_seconds", "host_joint_seconds",
+                                         "host_restore_seconds", "host_audit_seconds"))
+            if not (0 <= costs <= row["seconds"] + 1e-7 and math.isclose(costs, row["host_correction_seconds"])):
+                raise ValueError("Invalid host work partition")
         if trial["interval"]:
             trace_rows(gzip.decompress(samples.read_bytes()), row)
         verified = score(model, json.loads(gzip.decompress(point_file.read_bytes())), row)
@@ -205,10 +232,12 @@ def trial_group(task):
 def execute(args):
     out = args.output
     table = list(schedule(args.panel))
-    if args.panel in LOCAL and args.backend != "cpu":
+    if args.panel in LOCAL + review_panels.LOCAL and args.backend != "cpu":
         raise ValueError("Local cost screens require CPU")
     if args.workers < 1 or (args.backend == "cuda" and args.workers != 1):
         raise ValueError("Use a single GPU worker")
+    if args.panel.endswith("-cadence") and args.workers != 1:
+        raise ValueError("Cadence timings require one worker")
     plan = ROOT / "panels.json"
     if plan.exists() and json.loads(plan.read_text()) != {args.panel: table}:
         raise ValueError("Requested panel differs from frozen plan")
@@ -237,6 +266,10 @@ def execute(args):
             raise ValueError("Incomplete run or mismatched plan")
         if meta["source_manifest"] and digest(out.parent/"SHA256SUMS") != meta["source_manifest"]:
             raise ValueError("Unexpected source manifest")
+        if args.panel in review_panels.PANELS + review_panels.LOCAL and (
+                meta["warm_context"] != (args.backend == "cuda") or
+                ((args.backend == "cuda" or args.panel.endswith("-cadence")) and meta["workers"] != 1)):
+            raise ValueError("Invalid benchmark worker or CUDA warmup configuration")
     groups = []
     for i, row in enumerate(table):
         if not groups or row["problem"] != groups[-1][-1][1]["problem"]:
@@ -282,7 +315,8 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=("run", "verify"))
     parser.add_argument("data", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--panel", choices=PANELS + LOCAL + (audit_target.PANEL,), required=True)
+    parser.add_argument("--panel", choices=PANELS + LOCAL + (audit_target.PANEL,) +
+                        review_panels.PANELS + review_panels.LOCAL, required=True)
     parser.add_argument("--solver", type=Path)
     parser.add_argument("--backend", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--workers", type=int, default=1)

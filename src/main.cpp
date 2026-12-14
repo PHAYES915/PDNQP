@@ -1,4 +1,5 @@
 #include "pdnqp/solver.hpp"
+#include "policies.hpp"
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -6,13 +7,25 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #ifdef PDNQP_HAS_CUDA
 #include <cuda_runtime_api.h>
 #endif
 
 namespace {
 using pdnqp::Settings;
-const std::map<std::string, double Settings::*> real_options{
+using pdnqp::Policy;
+// The declaring type determines the expert listing. Keep a single parser
+// and a single field registry for old and new configuration files.
+template <class T> struct Field {
+    T Settings::*member;
+    bool expert;
+    template <class Owner> Field(T Owner::*field) : member(field), expert(!std::is_same_v<Owner, Settings>) {}
+};
+const std::map<std::string, Field<double>> real_options{
+    {"step_expansion_cap", &Settings::step_expansion_cap},
+    {"anderson_residual_limit", &Settings::anderson_residual_limit},
+    {"polish_pass_fraction", &Settings::polish_pass_fraction},
     {"step_recovery", &Settings::step_recovery},
     {"multiplier_fit_ratio", &Settings::multiplier_fit_ratio},
     {"abs_tol", &Settings::abs_tol},
@@ -49,7 +62,12 @@ const std::map<std::string, double Settings::*> real_options{
     {"certificate_tol", &Settings::certificate_tol},
     {"anderson_ridge", &Settings::anderson_ridge},
     {"anderson_max_gain", &Settings::anderson_max_gain}};
-const std::map<std::string, int Settings::*> int_options{
+const std::map<std::string, Field<int>> int_options{
+    {"warp_mass", &Settings::warp_mass},
+    {"restoration_refit_sweeps", &Settings::restoration_refit_sweeps},
+    {"equality_growth_hold", &Settings::equality_growth_hold},
+    {"penalty_decrease_budget", &Settings::penalty_decrease_budget},
+    {"joint_polish_steps", &Settings::joint_polish_steps},
     {"scaled_primal_mass", &Settings::scaled_primal_mass},
     {"consistent_dual_start", &Settings::consistent_dual_start},
     {"persist_primal_weight", &Settings::persist_primal_weight},
@@ -110,6 +128,9 @@ const char* acceptance_name(pdnqp::EqualityAcceptance acceptance) {
     case A::dual_projection: return "dual_projection";
     case A::multiplier_fit: return "multiplier_fit";
     case A::feasibility_polish: return "feasibility_polish";
+    case A::restoration_refit: return "restoration_refit";
+    case A::joint_polish: return "joint_polish";
+    case A::slack_repair: return "slack_repair";
     default: return "none";
     }
 }
@@ -118,15 +139,35 @@ void set(Settings& s, const std::string& line) {
     if (pos == std::string::npos)
         throw std::runtime_error("expected name=value: " + line);
     auto key = trim(line.substr(0, pos)), val = trim(line.substr(pos + 1));
+    for (const auto& field : pdnqp::policy_fields) {
+        if (key != field.name)
+            continue;
+        if (val != "manual" && val != "auto")
+            throw std::runtime_error(key + " expects manual or auto");
+        s.*field.member = val == "auto" ? Policy::automatic : Policy::manual;
+        return;
+    }
     std::size_t used = 0;
     if (auto p = real_options.find(key); p != real_options.end())
-        s.*(p->second) = std::stod(val, &used);
+        s.*(p->second.member) = std::stod(val, &used);
     else if (auto p = int_options.find(key); p != int_options.end())
-        s.*(p->second) = std::stoi(val, &used);
+        s.*(p->second.member) = std::stoi(val, &used);
     else
         throw std::runtime_error("unknown parameter: " + key);
     if (used != val.size())
         throw std::runtime_error("invalid value for " + key);
+}
+void print_settings(const Settings& s, bool expanded) {
+    if (!expanded)
+        for (const auto& field : pdnqp::policy_fields)
+            std::cout << field.name << '=' << (s.*field.member == Policy::automatic ? "auto" : "manual") << '\n';
+    std::cout << std::setprecision(17);
+    for (const auto& [key, field] : real_options)
+        if (expanded || !field.expert)
+            std::cout << key << '=' << s.*(field.member) << '\n';
+    for (const auto& [key, field] : int_options)
+        if (expanded || !field.expert)
+            std::cout << key << '=' << s.*(field.member) << '\n';
 }
 void config(Settings& s, const std::string& path) {
     std::ifstream f(path);
@@ -158,17 +199,16 @@ void array(std::ostream& out, const pdnqp::Vector& values) {
 int main(int argc, char** argv) {
     try {
         Settings settings;
-        if (argc == 2 && std::string(argv[1]) == "--defaults") {
-            for (const auto& [key, field] : real_options)
-                std::cout << key << '=' << settings.*field << '\n';
-            for (const auto& [key, field] : int_options)
-                std::cout << key << '=' << settings.*field << '\n';
+        if (argc == 2 && (std::string(argv[1]) == "--defaults" || std::string(argv[1]) == "--expert-defaults")) {
+            print_settings(settings, std::string(argv[1]) == "--expert-defaults");
             return 0;
         }
         if (argc < 2 || std::string(argv[1]) == "--help") {
             std::cout << "pdnqp-solve MODEL [--backend cpu|cuda] [--config FILE] [--set name=value] "
                          "[--solution FILE] [--trace FILE] [--warm-context]\n"
-                         "pdnqp-solve --defaults\n";
+                         "pdnqp-solve --defaults | --expert-defaults\n"
+                         "Use --defaults to list policies and limits. Each policy accepts manual (default) or auto.\n"
+                         "Add --effective-settings to print resolved values without solving.\n";
             return argc < 2 ? 2 : 0;
         }
 #ifdef PDNQP_HAS_CUDA
@@ -177,9 +217,13 @@ int main(int argc, char** argv) {
         auto backend = pdnqp::Backend::cpu;
 #endif
         std::string solution, trace;
-        bool warm_context = false;
+        bool warm_context = false, effective = false;
         for (int i = 2; i < argc; ++i) {
             std::string option = argv[i];
+            if (option == "--effective-settings") {
+                effective = true;
+                continue;
+            }
             if (option == "--warm-context") {
                 warm_context = true;
                 continue;
@@ -207,6 +251,10 @@ int main(int argc, char** argv) {
         if (!trace.empty() && trace == solution)
             throw std::runtime_error("trace and solution need separate files");
         auto p = pdnqp::read_problem(argv[1]);
+        if (effective) {
+            print_settings(settings.resolved(p), true);
+            return 0;
+        }
         if (warm_context) {
             if (backend != pdnqp::Backend::cuda)
                 throw std::runtime_error("--warm-context requires the CUDA backend");
@@ -227,7 +275,8 @@ int main(int argc, char** argv) {
                     "multiplier_step_inf,sigma_mean,sigma_max,sigma_min,penalty_updates,boosted_rows,fit_attempts,fit_sweeps,"
                     "inner_abs,inner_rel,ratio18,center_moved,anderson_applied,penalties_changed,equilibrations,"
                     "accepted_this_update,rejected_this_update,restarts_this_update,primal_weight_exit,step_factor_exit,"
-                    "fit_ratio_at_attempt,fit_success,slack_clears,slack_reactivations,audit_transposes\n";
+                    "fit_ratio_at_attempt,fit_success,slack_clears,slack_reactivations,audit_transposes,"
+                    "boosted_this_update,decreased_this_update,cleared_this_update,balance_hold,tightened,growth_hold\n";
             for (const auto& t : r.outer_trace)
                 file << t.update << ',' << t.passes << ',' << t.seconds << ',' << t.primal_ratio << ','
                      << t.dual_ratio << ',' << t.complementarity_ratio << ',' << t.multiplier_inf << ','
@@ -238,7 +287,9 @@ int main(int argc, char** argv) {
                      << t.equilibrations << ',' << t.accepted_this_update << ',' << t.rejected_this_update << ','
                      << t.restarts_this_update << ',' << t.primal_weight_exit << ',' << t.step_factor_exit << ','
                      << t.fit_ratio_at_attempt << ',' << t.fit_success << ',' << t.slack_clears << ','
-                     << t.slack_reactivations << ',' << t.audit_transposes << '\n';
+                     << t.slack_reactivations << ',' << t.audit_transposes << ',' << t.boosted_this_update
+                     << ',' << t.decreased_this_update << ',' << t.cleared_this_update << ',' << t.balance_hold
+                     << ',' << t.tightened << ',' << t.growth_hold << '\n';
         }
         if (!solution.empty()) {
             std::ofstream file(solution);
@@ -273,6 +324,24 @@ int main(int argc, char** argv) {
                   << ",\"inner_restarts\":" << r.inner_restarts
                   << ",\"center_moves\":" << r.center_moves
                   << ",\"anderson_steps\":" << r.anderson_steps
+                  << ",\"inner_checks\":" << r.inner_checks
+                  << ",\"inner_batches\":" << r.inner_batches
+                  << ",\"anderson_resets\":" << r.anderson_resets
+                  << ",\"slack_clear_checks\":" << r.slack_clear_checks
+                  << ",\"penalty_decreases\":" << r.penalty_decreases
+                  << ",\"restoration_refits\":" << r.restoration_refits
+                  << ",\"growth_holds\":" << r.growth_holds
+                  << ",\"restoration_fit_sweeps\":" << r.restoration_fit_sweeps
+                  << ",\"joint_polish_attempts\":" << r.joint_polish_attempts
+                  << ",\"joint_polish_iterations\":" << r.joint_polish_iterations
+                  << ",\"polish_attempts\":" << r.polish_attempts
+                  << ",\"polish_passes\":" << r.polish_passes
+                  << ",\"host_audit_seconds\":" << r.host_audit_seconds
+                  << ",\"host_fit_seconds\":" << r.host_fit_seconds
+                  << ",\"host_restore_seconds\":" << r.host_restore_seconds
+                  << ",\"host_joint_seconds\":" << r.host_joint_seconds
+                  << ",\"host_correction_seconds\":" << (r.host_audit_seconds + r.host_fit_seconds +
+                                                          r.host_restore_seconds + r.host_joint_seconds)
                   << ",\"boosted_rows\":" << r.boosted_rows
                   << ",\"multiplier_fit_attempts\":" << r.multiplier_fit_attempts
                   << ",\"multiplier_fit_sweeps\":" << r.multiplier_fit_sweeps
