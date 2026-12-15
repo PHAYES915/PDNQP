@@ -7,13 +7,14 @@ import signal
 import subprocess
 import sys
 import tempfile
+from fused_trial import PANELS as FUSION_PANELS
 from review_panels import PANELS as REVIEW_PANELS
 from time import monotonic
 
 
 def main():
     panel = sys.argv[1] if len(sys.argv) == 2 else "paired"
-    if panel not in ("paired", "followup", "kernels", "fused-trial", "joint-smoke", "joint-trace",
+    if panel not in ("paired", "followup", "kernels", *FUSION_PANELS, "joint-smoke", "joint-trace",
                      "joint-time", "joint-standard", "joint-high", "audit-target", *REVIEW_PANELS) or len(sys.argv) > 2:
         raise ValueError("Unknown GPU panel")
     # The CRC task launcher can block SIGCHLD. CMake's compiler probes rely on it.
@@ -47,18 +48,19 @@ def main():
     run("nvcc", "--version")
     run("cmake", "--version")
     run("cmake", "-S", root, "-B", build, "-DCMAKE_BUILD_TYPE=Release", "-DPDNQP_CUDA=ON",
+        "-DPDNQP_OPENMP=" + ("ON" if panel == "fused-openmp" else "OFF"),
         "-DBUILD_TESTING=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + arch,
         "-DCMAKE_CUDA_HOST_COMPILER=" + shutil.which("c++"), timeout=60)
     run("cmake", "--build", build, "--parallel", "4", timeout=150)
     solver = build / "pdnqp-solve"
     print("solver", hashlib.sha256(solver.read_bytes()).hexdigest(), flush=True)
-    if panel == "fused-trial":
+    if panel in FUSION_PANELS:
         run("ctest", "--test-dir", build, "-R", "^fused-trial-cuda$", "--no-tests=error",
             "--output-on-failure", "--timeout", "60")
     run("ctest", "--test-dir", build, "--output-on-failure", "--timeout", "60",
-        *(["-E", "^fused-trial-cuda$"] if panel == "fused-trial" else []), timeout=190)
-    if panel == "fused-trial":
-        run(sys.executable, "-u", root / "benchmarks/crc/fused_trial.py", solver, out, timeout=150)
+        *(["-E", "^fused-trial-cuda$"] if panel in FUSION_PANELS else []), timeout=190)
+    if panel in FUSION_PANELS:
+        run(sys.executable, "-u", root / "benchmarks/crc/fused_trial.py", solver, out, panel, timeout=150)
         print(f"VERIFIED {out.name} {monotonic()-start:.1f}s", flush=True)
         return
     runner = root / "benchmarks/crc" / ("row_shift_gpu.py" if panel == "paired" else "row_shift_followup.py")

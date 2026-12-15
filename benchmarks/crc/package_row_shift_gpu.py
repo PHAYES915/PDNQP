@@ -12,12 +12,12 @@ from row_shift_followup import schedule as followup
 from joint import PANELS as JOINT_PANELS, schedule as joint_trials
 from audit_target import PANEL as AUDIT_PANEL
 from review_panels import PANELS as REVIEW_PANELS
-from fused_trial import schedule as fusion_trials
+from fused_trial import PANELS as FUSION_PANELS, schedule as fusion_trials
 
 
 def freeze(destination, panel):
-    if panel == "fused-trial":
-        trials = list(fusion_trials())
+    if panel in FUSION_PANELS:
+        trials = list(fusion_trials(panel))
     elif panel in JOINT_PANELS + (AUDIT_PANEL,) + REVIEW_PANELS:
         trials = list(joint_trials(panel))
         if sum(t["time_limit"] for t in trials) > 600:
@@ -60,7 +60,7 @@ def freeze(destination, panel):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--panel", choices=("paired", "followup", "kernels", "fused-trial", *JOINT_PANELS, AUDIT_PANEL,
+    parser.add_argument("--panel", choices=("paired", "followup", "kernels", *FUSION_PANELS, *JOINT_PANELS, AUDIT_PANEL,
                                             *REVIEW_PANELS), required=True)
     args = parser.parse_args()
     freeze(args.destination, args.panel)

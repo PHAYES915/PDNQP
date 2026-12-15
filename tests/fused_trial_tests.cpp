@@ -10,6 +10,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef PDNQP_OPENMP
+#include <omp.h>
+#endif
 
 namespace {
 using namespace pdnqp;
@@ -77,6 +80,27 @@ bool same(const Result& a, const Result& b) {
 
 int main(int argc, char** argv) {
     const auto backend = argc > 1 && std::string(argv[1]) == "cuda" ? Backend::cuda : Backend::cpu;
+#ifdef PDNQP_OPENMP
+    if (backend == Backend::cpu) {
+        // 65,537 inner components exercise a full reduction tile and a one-term tail.
+        const Problem p = model(24577, 24576, 8192, 6, 7);
+        Settings s;
+        s.kkt_pass_limit = 128;
+        s.check_interval = 7;
+        s.inner_limit = 11;
+        omp_set_dynamic(0);
+        omp_set_num_threads(1);
+        const auto serial = solve(p, s, backend);
+        omp_set_num_threads(4);
+        for (int fused : {0, 1}) {
+            s.fused_trial = fused;
+            if (!serial.inner_iterations || !same(serial, solve(p, s, backend))) {
+                std::fprintf(stderr, "OpenMP changed the inner trial result (fused_trial=%d)\n", fused);
+                return 1;
+            }
+        }
+    }
+#endif
     struct Case {
         const char* label;
         int n, m, eq, long_rows;

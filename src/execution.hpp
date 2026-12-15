@@ -7,6 +7,9 @@
 #include <functional>
 #include <memory>
 #include <utility>
+#ifdef PDNQP_OPENMP
+#include <omp.h>
+#endif
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
 #include <cuda/atomic>
@@ -67,6 +70,18 @@ struct Csr {
 using Graph = std::function<void()>;
 
 struct Cpu {
+#ifdef PDNQP_OPENMP
+    // Small passes spend more time synchronizing the team than doing row work.
+    static bool parallel(int n) { return n >= 16384 && omp_get_max_threads() > 1; }
+
+    // Share scratch across call sites of the same result type on this host
+    // thread. Workers write disjoint indices and never access the TLS directly.
+    template <class R> static R* scratch(int n) {
+        static thread_local std::vector<R> terms;
+        if (terms.size() < std::size_t(n)) terms.resize(n);
+        return terms.data();
+    }
+#endif
     void* allocate(std::size_t bytes) { return ::operator new(bytes); }
     void release(void* p) { ::operator delete(p); }
     void upload(void* to, const void* from, std::size_t bytes) {
@@ -75,16 +90,44 @@ struct Cpu {
     void download(void* to, const void* from, std::size_t bytes) { upload(to, from, bytes); }
     void attach(Csr&, const SparseMatrix&, bool, bool) {}
     template <class F> void each(int size, F f) {
+#ifdef PDNQP_OPENMP
+        if (parallel(size)) {
+#pragma omp parallel for schedule(static) firstprivate(f)
+            for (int i = 0; i < size; ++i) f(i);
+            return;
+        }
+#endif
         for (int i = 0; i < size; ++i) f(i);
     }
     template <class R, class F> void reduce(int n, R* result, F f) {
         R value{};
+#ifdef PDNQP_OPENMP
+        // Compute independent terms concurrently. Merge in exactly the serial
+        // order so rounding and accept/reject decisions do not depend on team size.
+        if (parallel(n)) {
+            constexpr int block = 65536;
+            R* terms = scratch<R>(std::min(n, block));
+            for (int start = 0; start < n;) {
+                const int count = std::min(n - start, block);
+                each(count, [=](int j) { terms[j] = f(start + j); });
+                for (int j = 0; j < count; ++j) value.merge(terms[j]);
+                start += count;
+            }
+            *result = value;
+            return;
+        }
+#endif
         for (int i = 0; i < n; ++i) value.merge(f(i));
         *result = value;
     }
     void multiply(Csr matrix, const double* x, double* y) {
+#ifdef PDNQP_OPENMP
+        each(matrix.rows, [=](int i) { y[i] = matrix.dot(i, x); });
+#else
         for (int i = 0; i < matrix.rows; ++i) y[i] = matrix.dot(i, x);
+#endif
     }
+    // Exercise the fused CSR arithmetic in CPU diagnostics, even on one thread.
     bool row_products(const Csr&) const { return true; }
     template <class R, class F, class Finish> void reduce_then(int n, R* result, F f, Finish finish) {
         reduce(n, result, f);

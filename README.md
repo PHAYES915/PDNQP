@@ -16,6 +16,8 @@ ctest --test-dir build -C Release --output-on-failure
 ./build/pdnqp-solve examples/HS44.qp --backend cpu --solution hs44.json
 ```
 
+The serial CPU build is the diagnostic reference. For large CPU runs, configure a separate build with `-DPDNQP_OPENMP=ON` and set `OMP_NUM_THREADS` before starting the solver. Start with four threads for a single solve. When running many cases concurrently, budget the threads across all workers. [CPU timing and parity checks](benchmarks/fused_trial.md#cpu-diagnostics) describe the tradeoffs.
+
 The H100 build requires NVIDIA CUDA Toolkit 12 or later, cuSPARSE, and a supported host compiler.
 
 ```sh

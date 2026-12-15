@@ -8,12 +8,24 @@ import unittest
 
 import joint
 import audit_target
+import fused_trial
 import review_panels
 import joint_report
 from package_row_shift_gpu import freeze
 
 
 class JointTests(unittest.TestCase):
+    def test_fused_openmp_panel(self):
+        original = list(fused_trial.schedule())
+        extended = list(fused_trial.schedule("fused-openmp"))
+        self.assertEqual(len(original), 20)
+        self.assertEqual(extended[:20], original)
+        self.assertEqual(len(extended), 24)
+        self.assertEqual({t["problem"] for t in extended[20:]}, {"QPNBAND"})
+        for i in range(0, len(extended), 4):
+            flags = [t["fused_trial"] for t in extended[i:i+4]]
+            self.assertIn(flags, ([0, 1, 1, 0], [1, 0, 0, 1]))
+
     @unittest.skipUnless(os.environ.get("PDNQP_TEST_SOLVER"), "set PDNQP_TEST_SOLVER for native CPU integration")
     def test_consolidated_controls(self):
         exe = os.environ["PDNQP_TEST_SOLVER"]
