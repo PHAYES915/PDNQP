@@ -82,6 +82,27 @@ void test_equality_polish() {
     check(audit() == EqualityAcceptance::none && budget.passes == passes + 1, "expired audit skips work");
 }
 
+void test_exchange_face(Backend backend) {
+    // Nonadjacent equal columns. The concave exchange leaves both rows invariant.
+    auto p = make(3, {{0, 2, 1}, {2, 0, 1}, {1, 1, 1}}, {0, 0, 0}, 2,
+                  {{0, 0, 1}, {0, 2, 1}, {1, 0, 2}, {1, 2, 2}}, {0.5, -1}, 1,
+                  {-1, -1, -1}, {1, 1, 1});
+    Settings s;
+    s.abs_tol = s.rel_tol = 1e-7;
+    s.equality_face_polish_steps = 32;
+    s.kkt_pass_limit = 64;
+    auto result = solve(p, s, backend);
+    check(result.status == Status::stationary && result.outer_calls == 0 &&
+              result.joint_polish_iterations > 0 && std::abs(result.objective + 0.5) < 1e-7,
+          "exchange face must escape the symmetric saddle");
+    p.b[0] = -0.5; // Fixing the first upper bound now violates the partner's lower bound.
+    result = solve(p, s, backend);
+    check(result.joint_polish_attempts == 1 && result.outer_calls > 0 && result.kkt_passes <= 64,
+          "failed exchange must fall back within the original budget");
+    p.A.values.back() = 3;
+    check(!solve(p, s, backend).joint_polish_attempts, "different constraint columns forbid exchange");
+}
+
 void test_first_inner_average() {
     // The first accepted trial projects a feasible 1e16 warm start onto 1.
     // In double precision, adding (1 - 1e16) back to 1e16 gives zero.
@@ -1202,6 +1223,7 @@ int main(int argc, char** argv) {
         test_certified_proximal_shift();
         auto backend = argc == 2 && std::string(argv[1]) == "cuda" ? Backend::cuda : Backend::cpu;
         test_curvature_objective_scaling(backend);
+        test_exchange_face(backend);
         test_stationary_start(backend);
         test_slack_multiplier_repair(backend);
         test_feasibility_forcing(backend);

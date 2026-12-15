@@ -563,6 +563,13 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
             }
         }
     }
+    if (!full_kkt_verified && !shared && !reduction && s.equality_face_polish_steps && eq && eq < m &&
+        start.x.empty() && start.lambda.empty() && s.outer_limit > 0 && budget.available(4)) {
+        Start trial;
+        HostTimer timer{result.host_joint_seconds};
+        if (try_exchange_face(full, s, budget, result, trial))
+            accept_face(trial, EqualityAcceptance::face_start);
+    }
     if (!full_kkt_verified && polish_face && start.x.empty() && start.lambda.empty() && s.outer_limit > 0 &&
         budget.available()) {
         Start trial;

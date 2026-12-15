@@ -60,7 +60,7 @@ bool minres(Vector v, int limit, Budget& budget, std::int64_t& iterations, Multi
 } // namespace
 
 bool polish_active_face(const Problem& p, Start& trial, const Settings& s, Budget& budget,
-                        std::int64_t& iterations, Residuals& checked) {
+                        std::int64_t& iterations, Residuals& checked, const Vector* anchors) {
     const int n = p.Q.rows, m = p.A.rows;
     if (!m || !s.joint_polish_steps || !budget.available(4)) return false;
     const auto& at = budget.audit_transpose(p);
@@ -78,7 +78,12 @@ bool polish_active_face(const Problem& p, Start& trial, const Settings& s, Budge
     for (int j = 0; j < n; ++j) {
         const double g = qx[j] + p.c[j] + atl[j];
         const double tol = ct * std::max(1.0, std::abs(base.x[j]));
-        if (p.lower[j] == p.upper[j] || (base.x[j] - p.lower[j] <= tol && g >= 0))
+        if (anchors) {
+            if (std::isfinite((*anchors)[j]))
+                base.x[j] = (*anchors)[j];
+            else
+                sx[j] = p.lower[j] != p.upper[j];
+        } else if (p.lower[j] == p.upper[j] || (base.x[j] - p.lower[j] <= tol && g >= 0))
             base.x[j] = p.lower[j];
         else if (p.upper[j] - base.x[j] <= tol && g <= 0)
             base.x[j] = p.upper[j];
@@ -157,6 +162,52 @@ bool polish_active_face(const Problem& p, Start& trial, const Settings& s, Budge
         return true;
     };
     return minres(std::move(rhs), s.joint_polish_steps, budget, iterations, multiply, verify);
+}
+
+// If A_i == A_j, the exchange e_i - e_j preserves every constraint.
+// Negative curvature along it forces a minimum to an endpoint of the box
+// segment. Guess one bound per disjoint pair and leave the partner free.
+// The original KKT test decides whether this guessed face is usable.
+bool try_exchange_face(const Problem& p, const Settings& s, Budget& budget, Result& r, Start& trial) {
+    const auto& q = p.Q;
+    Vector diagonal(q.rows), anchors(q.rows, infinity);
+    std::vector<bool> used(q.rows);
+    for (int i = 0; i < q.rows; ++i)
+        for (int k = q.offsets[i]; k < q.offsets[i + 1]; ++k)
+            if (q.indices[k] == i) diagonal[i] = q.values[k];
+    bool found = false;
+    for (int i = 0; i < q.rows; ++i) {
+        if (used[i] || !std::isfinite(p.upper[i]) || p.lower[i] == p.upper[i]) continue;
+        for (int k = q.offsets[i]; k < q.offsets[i + 1]; ++k) {
+            int j = q.indices[k];
+            if (i == j || used[j] || p.lower[j] == p.upper[j] ||
+                q.values[k] <= 0.5 * diagonal[i] + 0.5 * diagonal[j])
+                continue;
+            const auto& at = budget.audit_transpose(p);
+            int a = at.offsets[i], b = at.offsets[j], size = at.offsets[i + 1] - a;
+            if (!size || size != at.offsets[j + 1] - b ||
+                !std::equal(at.indices.begin() + a, at.indices.begin() + a + size, at.indices.begin() + b) ||
+                !std::equal(at.values.begin() + a, at.values.begin() + a + size, at.values.begin() + b))
+                continue;
+            anchors[i] = p.upper[i];
+            used[i] = used[j] = found = true;
+            break;
+        }
+    }
+    if (!found || !budget.available(4)) return false;
+    trial.x.resize(q.rows);
+    for (int i = 0; i < q.rows; ++i) trial.x[i] = std::clamp(0.0, p.lower[i], p.upper[i]);
+    trial.lambda.assign(p.A.rows, 0);
+    Settings face = s;
+    face.joint_polish_steps = s.equality_face_polish_steps;
+    // Charge verification too. Leave at least half the remaining work for
+    // the ordinary solver if the chosen bound orientation is infeasible.
+    const double credit =
+        std::min(double(face.joint_polish_steps), std::floor((budget.pass_limit - budget.passes) / 2));
+    if (credit < 4) return false;
+    PolishWindow window(budget, r, credit);
+    ++r.joint_polish_attempts;
+    return polish_active_face(p, trial, face, budget, r.joint_polish_iterations, r.residuals, &anchors);
 }
 // All stages operate on the same full-space copy. A failed stage leaves it
 // unchanged. The original AL iterate is replaced only on verified success.

@@ -15,8 +15,11 @@ from review_panels import PANELS as REVIEW_PANELS
 from fused_trial import PANELS as FUSION_PANELS, schedule as fusion_trials
 
 
-def freeze(destination, panel):
-    if panel in FUSION_PANELS:
+def freeze(destination, panel, baseline=None):
+    if panel == "exchange":
+        from exchange import CASES
+        trials = [dict(problem=name, tol=tol, arm=arm) for name, tol in CASES for arm in ("before", "after")]
+    elif panel in FUSION_PANELS:
         trials = list(fusion_trials(panel))
     elif panel in JOINT_PANELS + (AUDIT_PANEL,) + REVIEW_PANELS:
         trials = list(joint_trials(panel))
@@ -36,6 +39,14 @@ def freeze(destination, panel):
         "crc/row_shift_worker.py", "crc/fused_trial.py", "crc/package_row_shift_gpu.py", "crc/joint.py",
         "crc/joint_report.py", "crc/joint_report.html", "crc/audit_target.py", "crc/review_panels.py")]
     entries = {p.relative_to(ROOT).as_posix(): p.read_bytes().replace(b"\r\n", b"\n") for p in files}
+    if panel == "exchange":
+        import subprocess
+        import zipfile
+        data = subprocess.check_output(["git", "-C", str(baseline or ROOT), "archive", "--format=zip",
+                                        "52a4e82", "CMakeLists.txt", "include", "src"])
+        with zipfile.ZipFile(BytesIO(data)) as archive:
+            entries.update(("before/" + n, archive.read(n)) for n in archive.namelist() if not n.endswith("/"))
+        entries["benchmarks/crc/exchange.py"] = (ROOT / "benchmarks/crc/exchange.py").read_bytes()
     for name in sorted(models):
         path, _, _ = model_for(ROOT / "benchmark-data", name)
         for p in (path, path.with_suffix(".meta.json")):
@@ -60,7 +71,8 @@ def freeze(destination, panel):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--panel", choices=("paired", "followup", "kernels", *FUSION_PANELS, *JOINT_PANELS, AUDIT_PANEL,
+    parser.add_argument("--panel", choices=("exchange", "paired", "followup", "kernels", *FUSION_PANELS, *JOINT_PANELS, AUDIT_PANEL,
                                             *REVIEW_PANELS), required=True)
+    parser.add_argument("--baseline", type=Path, help="Git checkout containing the exchange reference")
     args = parser.parse_args()
-    freeze(args.destination, args.panel)
+    freeze(args.destination, args.panel, args.baseline)
