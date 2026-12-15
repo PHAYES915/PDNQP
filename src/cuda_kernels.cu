@@ -52,8 +52,12 @@ Cuda::Cuda() : plans(std::make_unique<Plans>()) {
     try {
         sparse_check(cusparseCreate(&plans->handle));
         sparse_check(cusparseSetStream(plans->handle, stream));
-        scratch = allocate(gpu::max_blocks * gpu::max_reduction_width * sizeof(double));
+        constexpr auto bytes = gpu::max_blocks * gpu::max_reduction_width * sizeof(double);
+        scratch = allocate(bytes + sizeof(unsigned));
+        retired = reinterpret_cast<unsigned*>(static_cast<char*>(scratch) + bytes);
+        gpu::check(cudaMemsetAsync(retired, 0, sizeof(unsigned), stream));
     } catch (...) {
+        release(scratch);
         cudaStreamDestroy(stream);
         throw;
     }

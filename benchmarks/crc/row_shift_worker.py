@@ -13,7 +13,7 @@ from time import monotonic
 
 def main():
     panel = sys.argv[1] if len(sys.argv) == 2 else "paired"
-    if panel not in ("paired", "followup", "kernels", "joint-smoke", "joint-trace",
+    if panel not in ("paired", "followup", "kernels", "fused-trial", "joint-smoke", "joint-trace",
                      "joint-time", "joint-standard", "joint-high", "audit-target", *REVIEW_PANELS) or len(sys.argv) > 2:
         raise ValueError("Unknown GPU panel")
     # The CRC task launcher can block SIGCHLD. CMake's compiler probes rely on it.
@@ -52,7 +52,15 @@ def main():
     run("cmake", "--build", build, "--parallel", "4", timeout=150)
     solver = build / "pdnqp-solve"
     print("solver", hashlib.sha256(solver.read_bytes()).hexdigest(), flush=True)
-    run("ctest", "--test-dir", build, "--output-on-failure", "--timeout", "60", timeout=190)
+    if panel == "fused-trial":
+        run("ctest", "--test-dir", build, "-R", "^fused-trial-cuda$", "--no-tests=error",
+            "--output-on-failure", "--timeout", "60")
+    run("ctest", "--test-dir", build, "--output-on-failure", "--timeout", "60",
+        *(["-E", "^fused-trial-cuda$"] if panel == "fused-trial" else []), timeout=190)
+    if panel == "fused-trial":
+        run(sys.executable, "-u", root / "benchmarks/crc/fused_trial.py", solver, out, timeout=150)
+        print(f"VERIFIED {out.name} {monotonic()-start:.1f}s", flush=True)
+        return
     runner = root / "benchmarks/crc" / ("row_shift_gpu.py" if panel == "paired" else "row_shift_followup.py")
     if panel.startswith("joint-") or panel == "audit-target" or panel in REVIEW_PANELS:
         runner = root / "benchmarks/crc/joint.py"

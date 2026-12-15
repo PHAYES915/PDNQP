@@ -31,6 +31,7 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(run.stdout, "")
 
     def test_default_valued_assignments(self):
+        self.reject("fused_trial", self.example, "--set", "fused_trial=2")
         cases = {"scaling": ["sigma_init=20", "check_interval=96", "scale_initial_penalty_by_rows=0",
                              "eliminate_fixed_variables=0", "curvature_objective_scaling=0"],
                  "penalty": ["uniform_penalty_growth=0", "penalty_growth=1.1", "penalty_stall_window=16"],
@@ -82,7 +83,7 @@ class ReplayTests(unittest.TestCase):
                 with patch.object(audit_target, "settings", side_effect=AssertionError("used frozen rules")):
                     cfg, values = joint.settings(model, trial, snapshots)
                 self.assertIsNone(cfg)
-                self.assertEqual(len(values), 90)
+                self.assertEqual(len(values), 91)
                 oldcfg, oldflags = joint.settings(model, trial)
                 tol = joint.PROFILES[trial["profile"]][0]
                 oldflags += [f"abs_tol={tol}", f"rel_tol={tol}", "kkt_pass_limit=" + str(trial["pass_cap"]),

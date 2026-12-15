@@ -1,6 +1,6 @@
 # PDNQP file dependencies
 
-24 solver files · 2 test files · 55 direct project includes
+24 solver files · 3 test files · 56 direct project includes
 
 The first two graphs follow each file's quoted `#include` directives. Arrows point from a file to a header it includes. They omit system headers. The [CMake graph](#build-targets) shows where the compiled implementations enter the build.
 
@@ -86,7 +86,7 @@ flowchart LR
 
 ## Test files
 
-These 11 additional includes come from `tests/`. The test sources use the same headers as the solver.
+These 12 additional includes come from `tests/`. The test sources use the same headers as the solver.
 
 ```mermaid
 flowchart LR
@@ -102,6 +102,8 @@ flowchart LR
     n9["policies.hpp"]:::header
     n10["outer_residuals.hpp"]:::header
     n11["scaling.hpp"]:::header
+    n12["fused_trial_tests.cpp"]:::unit
+    n12 --> n3
     n0 --> n1
     n2 --> n3
     n2 --> n4
@@ -121,7 +123,7 @@ flowchart LR
 
 ## Build targets
 
-[The build definition](../CMakeLists.txt) compiles six C++ translation units into `pdnqp` by default. With `PDNQP_CUDA=ON`, the build also compiles `cuda_kernels.cu` and uses the CUDA compiler for `inner_solver.cpp` and `outer_solver.cpp`. Both test executables require `BUILD_TESTING`. The CUDA sparse-product test additionally requires CUDA.
+[The build definition](../CMakeLists.txt) compiles six C++ translation units into `pdnqp` by default. With `PDNQP_CUDA=ON`, the build also compiles `cuda_kernels.cu` and uses the CUDA compiler for `inner_solver.cpp` and `outer_solver.cpp`. All three test executables require `BUILD_TESTING`. The CUDA sparse-product test additionally requires CUDA.
 
 ```mermaid
 flowchart LR
@@ -141,6 +143,10 @@ flowchart LR
     n13["polish.cpp"]:::unit
     n14["cuda_kernels.cu"]:::gpu
     n15["CUDA::cusparse"]:::gpu
+    n16["pdnqp-fused-trial-tests"]:::unit
+    n17["fused_trial_tests.cpp"]:::unit
+    n16 -->|compiles| n17
+    n16 -->|links| n2
     n0 -->|compiles| n1
     n0 -->|links| n2
     n0 -->|links| n3
@@ -193,6 +199,7 @@ The last column lists the source files that include each header directly or thro
 | [`src/residuals.hpp`](../src/residuals.hpp) | Declares residual evaluation from cached products. | `equality_polish.cpp`, `outer_solver.cpp`, `polish.cpp`, `problem.cpp`, `solver_tests.cpp` |
 | [`src/scaling.cpp`](../src/scaling.cpp) | Scales the problem and estimates the proximal shift. | — |
 | [`src/scaling.hpp`](../src/scaling.hpp) | Declares the scaled problem and scaling routine. | `inner_solver.cpp`, `outer_solver.cpp`, `scaling.cpp`, `cuda_spmv_tests.cu`, `solver_tests.cpp` |
-| [`include/pdnqp/solver.hpp`](../include/pdnqp/solver.hpp) | Defines the public model, settings, solve interface and results. | `cuda_kernels.cu`, `equality_polish.cpp`, `inner_solver.cpp`, `main.cpp`, `outer_solver.cpp`, `polish.cpp`, `problem.cpp`, `scaling.cpp`, `cuda_spmv_tests.cu`, `solver_tests.cpp` |
-| [`tests/cuda_spmv_tests.cu`](../tests/cuda_spmv_tests.cu) | Checks CUDA sparse products and mass calculations. | — |
+| [`include/pdnqp/solver.hpp`](../include/pdnqp/solver.hpp) | Defines the public model, settings, solve interface and results. | `cuda_kernels.cu`, `equality_polish.cpp`, `inner_solver.cpp`, `main.cpp`, `outer_solver.cpp`, `polish.cpp`, `problem.cpp`, `scaling.cpp`, `cuda_spmv_tests.cu`, `fused_trial_tests.cpp`, `solver_tests.cpp` |
+| [`tests/cuda_spmv_tests.cu`](../tests/cuda_spmv_tests.cu) | Checks CUDA sparse products, mass calculations and fused reduction replay. | — |
+| [`tests/fused_trial_tests.cpp`](../tests/fused_trial_tests.cpp) | Compares separate and fused execution on the same backend. | — |
 | [`tests/solver_tests.cpp`](../tests/solver_tests.cpp) | Tests solver behavior, policy combinations and replay. | — |

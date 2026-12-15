@@ -116,6 +116,7 @@ struct AndersonTuning {
 };
 
 struct CudaTuning {
+    int fused_trial = 1;         // Commit on the next point read and combine eligible sparse products.
     int fuse_short_row_dual = 0; // Fuse eligible B*w with the trial dual update.
     int warp_mass = 0;           // Parallel CUDA mass sums on long rows. Changes summation order.
 };

@@ -40,6 +40,8 @@ template <class Backend> class InnerSolver {
     void start(const double* x, const double* ax, const double* center, const double* lambda,
                const double* sigma, const double* c, const double* b, const double* lower,
                const double* upper, double shift, bool same_scaling = false);
+    // Only convergence exposes committed points. A continuation may have
+    // one accepted candidate pending until the next primal step or check.
     InnerStatus advance(double abs_tol, double rel_tol, Budget&);
     void extract(double* x);
     void trial();

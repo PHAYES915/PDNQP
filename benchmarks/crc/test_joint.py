@@ -25,7 +25,9 @@ class JointTests(unittest.TestCase):
         policies = {name + "_policy" for name in
                     ("penalty", "inner", "scaling", "convergence", "polish")}
         self.assertEqual(len(public), 20)
-        self.assertEqual(len(expert), 90)
+        self.assertEqual(len(expert), 91)
+        self.assertEqual(expert["fused_trial"], "1")
+        self.assertNotIn("fused_trial", public)
         self.assertEqual({k for k in public if k not in expert}, policies)
         for key in policies:
             self.assertEqual(public[key], "manual")

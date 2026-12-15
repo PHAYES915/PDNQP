@@ -80,6 +80,10 @@ def compare(args, trial, model_data, row):
     expanded = effective_settings(manual, model_hash, tol)
     if not args.historical:
         expected = effective_settings(baseline, model_hash, tol, require_header=False)
+        # Pre-fusion binaries always ran separate kernels. The only allowed
+        # schema difference is the new execution switch at its tested default.
+        if "fused_trial" in expanded:
+            expected.setdefault("fused_trial", "1")
         if expanded != expected:
             raise ValueError(f"manual settings mismatch {sorted(set(expected.items()) ^ set(expanded.items()))}")
         if trial["arm"] == "candidate":
@@ -165,7 +169,10 @@ def main():
         if len(expected) != 82 or expected.keys() & NEW_DEFAULTS.keys():
             parser.error("--historical requires the 6913027 CLI")
         expected.update(NEW_DEFAULTS)
-    if expected != defaults(args.candidate):
+    candidate_defaults = defaults(args.candidate)
+    if "fused_trial" in candidate_defaults:
+        expected.setdefault("fused_trial", 1)
+    if expected != candidate_defaults:
         raise ValueError("Numerical defaults changed")
     hashes = dict(baseline_sha256=joint.digest(args.baseline), candidate_sha256=joint.digest(args.candidate))
     groups = defaultdict(list)

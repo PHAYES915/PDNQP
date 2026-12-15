@@ -58,6 +58,31 @@ void check_equilibration_graph(pdnqp::Arena<pdnqp::Cuda>& memory, bool warp, boo
     }
 }
 
+// Exercise both reduction stages, including more partials than threads
+// and a grid-stride loop. A replay must consume fresh data exactly once.
+void check_fused_reduction(pdnqp::Arena<pdnqp::Cuda>& memory) {
+    using namespace pdnqp;
+    auto& device = memory.device;
+    auto baseline = memory.make<Sums<2>>(), fused = memory.make<Sums<2>>();
+    auto count = memory.put(std::vector<int>{0});
+    for (int n : {1, 256, 257, 65537, 270001}) {
+        auto terms = [=] __device__(int i) {
+            return Sums<2>{{1.0 / (i + 1.0), double(*count + i)}};
+        };
+        auto finish = [=] __device__(int) {
+            if (fused->v[0] == baseline->v[0] && fused->v[1] == baseline->v[1]) ++*count;
+        };
+        auto replay = device.capture([&] {
+            device.reduce(n, baseline, terms);
+            device.reduce_then(n, fused, terms, finish);
+        });
+        int expected = read_scalar(device, count);
+        for (int j = 0; j < 32; ++j) replay();
+        if (read_scalar(device, count) != expected + 32)
+            throw std::runtime_error("fused reduction or its graph replay differs from the reference");
+    }
+}
+
 void check_failed_batch(pdnqp::Arena<pdnqp::Cuda>& memory) {
     using namespace pdnqp;
     Problem p{SparseMatrix::from_entries(1, 1, {}), SparseMatrix::from_entries(0, 1, {}),
@@ -142,6 +167,7 @@ int main() {
         check_equilibration_graph(memory, false, false);
         check_equilibration_graph(memory, true, false);
         check_equilibration_graph(memory, true, true);
+        check_fused_reduction(memory);
         check_failed_batch(memory);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -60,6 +60,19 @@ PD_HD inline Maxima<4> point_residual(const InnerData& a, const Point& p, int i)
     double sd = maximum(1, maximum(absolute(p.Hw[i]), maximum(absolute(a.cost[i]), absolute(p.Bty[i]))));
     return Maxima<4>{{rp, sp, rd, sd}};
 }
+// An accepted candidate is consumed exactly once. Only the same component
+// is read here and overwritten by the following primal step.
+PD_HD inline void commit_accepted(Point p, Point avg, Point next, const TrialControl* state, int m, int i) {
+    if (!state->accept) return;
+    double alpha = state->average_weight;
+    commit_component(p.w[i], avg.w[i], next.w[i], alpha);
+    commit_component(p.Hw[i], avg.Hw[i], next.Hw[i], alpha);
+    commit_component(p.Bty[i], avg.Bty[i], next.Bty[i], alpha);
+    if (i < m) {
+        commit_component(p.y[i], avg.y[i], next.y[i], alpha);
+        commit_component(p.Bw[i], avg.Bw[i], next.Bw[i], alpha);
+    }
+}
 } // namespace
 
 template <class B>
@@ -310,39 +323,30 @@ template <class B> void InnerSolver<B>::trial() {
     const double expansion = settings.step_expansion_cap;
     // PDQP.jl solver_gpu.jl primal and dual kernels, with (29)-(30) replacing
     // the scalar steps. Cached products make (31) cost no additional SpMV.
-    device.each(a.size, [=] PD_HD(int i) {
+    const bool fused = settings.fused_trial;
+    auto update_primal = [=] PD_HD(int i) {
+        if (fused) commit_accepted(p, avg, next, state, a.m, i);
         double alpha = 2.0 / (state->epoch + 2);
         double tau = safety * state->step_factor / (state->weight * a.primal_mass[i]);
         double grad = a.cost[i] + (1 - alpha) * avg.Hw[i] + alpha * p.Hw[i] - p.Bty[i];
         next.w[i] = clip(p.w[i] - tau * grad, a.lower[i], a.upper[i]);
-    });
-    device.multiply(a.H, next.w, next.Hw);
+    };
     auto update_dual = [=] PD_HD(int i, double next_Bw) {
         double beta = double(state->epoch) / (state->epoch + 1);
         double eta = safety * state->step_factor * state->weight / a.dual_mass[i];
         next.y[i] = p.y[i] + eta * (a.rhs[i] - next_Bw - beta * (next_Bw - p.Bw[i]));
     };
-    bool fused = false;
-#ifdef __CUDACC__
-    if constexpr (std::is_same_v<B, Cuda>) {
-        fused = settings.fuse_short_row_dual && a.B.short_rows;
-        if (fused) device.multiply_short_rows(a.B, next.w, next.Bw, update_dual);
-    }
-#endif
-    if (!fused) {
-        device.multiply(a.B, next.w, next.Bw);
-        device.each(a.m, [=] PD_HD(int i) { update_dual(i, next.Bw[i]); });
-    }
-    device.multiply(a.Bt, next.y, next.Bty);
-    device.reduce(a.size, terms, [=] PD_HD(int i) {
+    const bool rows_bt = fused && device.row_products(a.Bt);
+    auto movement_terms = [=] PD_HD(int i) {
+        if (rows_bt) next.Bty[i] = a.Bt.dot(i, next.y);
         double dw = next.w[i] - p.w[i];
         double metric = state->weight * a.primal_mass[i] * square(dw);
         if (i < a.m) metric += a.dual_mass[i] * square(next.y[i] - p.y[i]) / state->weight;
         double interaction =
             0.5 * absolute(dw * (next.Hw[i] - p.Hw[i])) + absolute(dw * (next.Bty[i] - p.Bty[i]));
         return Sums<2>{{metric, interaction}};
-    });
-    device.each(1, [=] PD_HD(int) {
+    };
+    auto decide = [=] PD_HD(int) {
         // Section 3.3.6, (31), sums of elementwise absolute interactions.
         state->accept = 0;
         if (state->failed) return;
@@ -371,18 +375,30 @@ template <class B> void InnerSolver<B>::trial() {
         ++state->accepted;
         ++state->epoch;
         state->consecutive_rejections = 0;
-    });
-    device.each(a.size, [=] PD_HD(int i) {
-        if (!state->accept) return;
-        double alpha = state->average_weight;
-        commit_component(p.w[i], avg.w[i], next.w[i], alpha);
-        commit_component(p.Hw[i], avg.Hw[i], next.Hw[i], alpha);
-        commit_component(p.Bty[i], avg.Bty[i], next.Bty[i], alpha);
+    };
+
+    device.each(a.size, update_primal);
+    // A cuSPARSE plan owns its product and its summation order. Only inline
+    // products already computed one row per thread in the original path.
+    const bool rows_h = fused && device.row_products(a.H);
+    const bool rows_b = fused ? device.row_products(a.B) : settings.fuse_short_row_dual && a.B.short_rows;
+    if (!rows_h) device.multiply(a.H, next.w, next.Hw);
+    if (!rows_b) device.multiply(a.B, next.w, next.Bw);
+    device.each(rows_h ? a.size : a.m, [=] PD_HD(int i) {
+        if (rows_h) next.Hw[i] = a.H.dot(i, next.w);
         if (i < a.m) {
-            commit_component(p.y[i], avg.y[i], next.y[i], alpha);
-            commit_component(p.Bw[i], avg.Bw[i], next.Bw[i], alpha);
+            if (rows_b) next.Bw[i] = a.B.dot(i, next.w);
+            update_dual(i, next.Bw[i]);
         }
     });
+    if (!rows_bt) device.multiply(a.Bt, next.y, next.Bty);
+    if (fused) {
+        device.reduce_then(a.size, terms, movement_terms, decide);
+    } else {
+        device.reduce(a.size, terms, movement_terms);
+        device.each(1, decide);
+        device.each(a.size, [=] PD_HD(int i) { commit_accepted(p, avg, next, state, a.m, i); });
+    }
 }
 template <class B> void InnerSolver<B>::set_point(Point from, Point to) {
     int m = data.m;
@@ -390,20 +406,24 @@ template <class B> void InnerSolver<B>::set_point(Point from, Point to) {
 }
 template <class B> void InnerSolver<B>::check_points(bool allow_restart) {
     auto a = data;
-    auto cur = current, avg = averaged;
+    auto cur = current, avg = averaged, next = candidate;
     auto measured = &metrics->candidates;
     // Compare both points in one pass over the bounds and right-hand side.
     // Both points already have all three sparse products cached.
-    device.reduce(a.size, measured, [=] PD_HD(int i) {
+    auto trial_state = control;
+    const bool fused = settings.fused_trial;
+    auto residuals = [=] PD_HD(int i) {
+        if (fused) commit_accepted(cur, avg, next, trial_state, a.m, i);
         auto c = point_residual(a, cur, i);
         auto m = point_residual(a, avg, i);
         return Maxima<8>{{c.v[0], c.v[1], c.v[2], c.v[3], m.v[0], m.v[1], m.v[2], m.v[3]}};
-    });
+    };
     auto result = check;
-    auto trial_state = control;
     double sufficient = settings.restart_sufficient, necessary = settings.restart_necessary;
     double fraction = settings.restart_fraction;
-    device.each(1, [=] PD_HD(int) {
+    auto decide = [=] PD_HD(int) {
+        // Even a stop-only check consumes the pending acceptance.
+        if (fused) trial_state->accept = 0;
         // Sections 3.3.3 and 3.3.7. Prefer a passing point, then the one with
         // the smaller relative KKT residual. PDQP's restart tests use progress
         // since the last restart and the fraction of iterations in this epoch.
@@ -441,7 +461,13 @@ template <class B> void InnerSolver<B>::check_points(bool allow_restart) {
             result->previous_ratio = ratio;
             result->action = CheckAction::keep_iterating;
         }
-    });
+    };
+    if (fused) {
+        device.reduce_then(a.size, measured, residuals, decide);
+    } else {
+        device.reduce(a.size, measured, residuals);
+        device.each(1, decide);
+    }
 }
 template <class B> void InnerSolver<B>::restart(Point chosen) {
     auto rw = reference_w, ry = reference_y;

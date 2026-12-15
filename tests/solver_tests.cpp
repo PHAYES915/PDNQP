@@ -96,6 +96,11 @@ void test_first_inner_average() {
     inner.start(&x, nullptr, &center, nullptr, nullptr, p.c.data(), nullptr,
                 p.lower.data(), p.upper.data(), 1);
     inner.trial();
+    check(inner.control->accept && inner.candidate.w[0] == 1 && inner.current.w[0] == x,
+          "fused trial defers an accepted candidate");
+    inner.check->abs_tol = inner.check->rel_tol = 0;
+    inner.check_points(false);
+    check(!inner.control->accept, "stop-only check consumes the pending acceptance");
     check(inner.control->accepted == 1 && inner.current.w[0] == 1 && inner.current.Hw[0] == 1,
           "first trial must land on the lower bound");
     check(inner.averaged.w[0] == inner.current.w[0] && inner.averaged.Hw[0] == inner.current.Hw[0],

@@ -50,11 +50,13 @@ Start with [the public interface](include/pdnqp/solver.hpp) and [the dependency 
 
 The CPU and CUDA backends share both algorithms. Applying `H` and `B` separately keeps the penalty-weighted normal matrix implicit. CUDA graphs replay the trial and acceptance decision, the stopping check on the current and averaged points, and a restart from either point. The device evaluates (26) and (27). The host reads small control records at batch and check boundaries.
 
+The [fused trial](benchmarks/fused_trial.md) defers an accepted update to the next point read. It combines eligible row products and the decision into three launches per trial when all products use short rows. Use `--set fused_trial=0` to reproduce the separate launch sequence, including when replaying a pre-fusion config that lacks this field.
+
 ## Configuration and reproduction choices
 
 ### Everyday settings
 
-`--defaults` lists 20 settings. The five policies default to `manual`, so a run without flags keeps the numerical defaults from Appendix A, Table 3. `--expert-defaults` exports all 90 numeric fields. Existing configuration files and named C++ field access still work. Rebuild C++ clients because the layout of `Settings` changed.
+`--defaults` lists 20 settings. The five policies default to `manual`, so a run without flags keeps the numerical defaults from Appendix A, Table 3. `--expert-defaults` exports all 91 numeric fields. Existing configuration files and named C++ field access still work. Rebuild C++ clients because the layout of `Settings` changed.
 
 | Purpose | Settings |
 | --- | --- |
@@ -165,7 +167,7 @@ Automatic penalties use a row-specific shift floor, an original-coordinate feasi
 
 ### Checking reproducibility
 
-Use `--expert-defaults` to save the 90 numeric defaults for portable manual runs. The short `--defaults` listing is for discovery. Use `--effective-settings` to capture a specific run after all options are applied. This reads the model without solving or initializing CUDA. The first comment records a SHA-256 digest of the model file bytes and both tolerances. Loading a pinned file checks the model and final tolerances, even after later overrides. Regenerate the export when the model, file encoding or requested tolerances change. Older files without that header remain portable and cannot detect a stale model.
+Use `--expert-defaults` to save the 91 numeric defaults for portable manual runs. The short `--defaults` listing is for discovery. Use `--effective-settings` to capture a specific run after all options are applied. This reads the model without solving or initializing CUDA. The first comment records a SHA-256 digest of the model file bytes and both tolerances. Loading a pinned file checks the model and final tolerances, even after later overrides. Regenerate the export when the model, file encoding or requested tolerances change. Older files without that header remain portable and cannot detect a stale model.
 
 ```sh
 ./build/pdnqp-solve --expert-defaults > baseline.cfg

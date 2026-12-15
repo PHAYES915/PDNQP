@@ -12,10 +12,13 @@ from row_shift_followup import schedule as followup
 from joint import PANELS as JOINT_PANELS, schedule as joint_trials
 from audit_target import PANEL as AUDIT_PANEL
 from review_panels import PANELS as REVIEW_PANELS
+from fused_trial import schedule as fusion_trials
 
 
 def freeze(destination, panel):
-    if panel in JOINT_PANELS + (AUDIT_PANEL,) + REVIEW_PANELS:
+    if panel == "fused-trial":
+        trials = list(fusion_trials())
+    elif panel in JOINT_PANELS + (AUDIT_PANEL,) + REVIEW_PANELS:
         trials = list(joint_trials(panel))
         if sum(t["time_limit"] for t in trials) > 600:
             raise ValueError("Insufficient room for preparation and verification")
@@ -30,7 +33,7 @@ def freeze(destination, panel):
         "cutest107.csv", "models.py", "run_cutest.py", "work_budget.py", "outer_convergence.py",
         "configs/fixed-equalities.cfg", "configs/automatic-solver.cfg", "crc/solver_policy.py", "crc/experiment.json",
         "crc/row_shift_gpu.py", "crc/row_shift_followup.py", "crc/row_shift_gpu.sbatch",
-        "crc/row_shift_worker.py", "crc/package_row_shift_gpu.py", "crc/joint.py",
+        "crc/row_shift_worker.py", "crc/fused_trial.py", "crc/package_row_shift_gpu.py", "crc/joint.py",
         "crc/joint_report.py", "crc/joint_report.html", "crc/audit_target.py", "crc/review_panels.py")]
     entries = {p.relative_to(ROOT).as_posix(): p.read_bytes().replace(b"\r\n", b"\n") for p in files}
     for name in sorted(models):
@@ -57,7 +60,7 @@ def freeze(destination, panel):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--panel", choices=("paired", "followup", "kernels", *JOINT_PANELS, AUDIT_PANEL,
+    parser.add_argument("--panel", choices=("paired", "followup", "kernels", "fused-trial", *JOINT_PANELS, AUDIT_PANEL,
                                             *REVIEW_PANELS), required=True)
     args = parser.parse_args()
     freeze(args.destination, args.panel)

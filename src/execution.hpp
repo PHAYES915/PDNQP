@@ -9,6 +9,7 @@
 #include <utility>
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#include <cuda/atomic>
 #define PD_HD __host__ __device__
 #else
 #define PD_HD
@@ -84,6 +85,11 @@ struct Cpu {
     void multiply(Csr matrix, const double* x, double* y) {
         for (int i = 0; i < matrix.rows; ++i) y[i] = matrix.dot(i, x);
     }
+    bool row_products(const Csr&) const { return true; }
+    template <class R, class F, class Finish> void reduce_then(int n, R* result, F f, Finish finish) {
+        reduce(n, result, f);
+        finish(0);
+    }
     Graph capture(Graph sequence) { return sequence; }
 };
 
@@ -109,18 +115,52 @@ template <class R> __device__ R warp_reduce(R value) {
     }
     return value;
 }
-template <class R, class F> __global__ void reduce_kernel(int n, R* output, F f) {
+// Thread zero receives the block result. Both paths use exactly this tree.
+template <class R> __device__ R block_reduce(R value) {
     __shared__ R warps[threads / 32];
-    R value{};
-    for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
-        value.merge(f(int(i)));
     value = warp_reduce(value);
     if ((threadIdx.x & 31) == 0) warps[threadIdx.x / 32] = value;
     __syncthreads();
     if (threadIdx.x < 32) {
         value = threadIdx.x < threads / 32 ? warps[threadIdx.x] : R{};
         value = warp_reduce(value);
-        if (threadIdx.x == 0) output[blockIdx.x] = value;
+    }
+    return value;
+}
+template <class R, class F> __device__ R reduce_rows(int n, F f) {
+    R value{};
+    for (long long i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        value.merge(f(int(i)));
+    return block_reduce(value);
+}
+template <class R, class F> __global__ void reduce_kernel(int n, R* output, F f) {
+    const auto value = reduce_rows<R>(n, f);
+    if (threadIdx.x == 0) output[blockIdx.x] = value;
+}
+
+// Publish one partial per block. The acquire/release chain makes all earlier
+// partials visible to the last block, which repeats the ordinary second pass
+// in block-index order. No block waits for a block that has yet to run.
+template <class R, class F, class Finish>
+__global__ void reduce_then_kernel(int n, R* partial, R* output, unsigned* retired, F f, Finish finish) {
+    __shared__ bool last;
+    R value = reduce_rows<R>(n, f);
+    if (gridDim.x > 1) {
+        if (threadIdx.x == 0) {
+            partial[blockIdx.x] = value;
+            cuda::atomic_ref<unsigned, cuda::thread_scope_device> counter(*retired);
+            last = counter.fetch_add(1u, cuda::memory_order_acq_rel) == gridDim.x - 1;
+            if (last) counter.store(0u, cuda::memory_order_relaxed);
+        }
+        __syncthreads();
+        if (!last) return;
+        value = R{};
+        for (unsigned i = threadIdx.x; i < gridDim.x; i += blockDim.x) value.merge(partial[i]);
+        value = block_reduce(value);
+    }
+    if (threadIdx.x == 0) {
+        *output = value;
+        finish(0);
     }
 }
 inline int blocks(int n) {
@@ -160,6 +200,12 @@ class Cuda {
             gpu::map_warps<<<blocks, gpu::threads, 0, stream>>>(n, f);
         }
     }
+    bool row_products(const Csr& a) const { return a.short_rows || !a.plan; }
+    template <class R, class F, class Finish> void reduce_then(int n, R* result, F f, Finish finish) {
+        static_assert(R::width <= gpu::max_reduction_width);
+        gpu::reduce_then_kernel<<<gpu::blocks(n), gpu::threads, 0, stream>>>(n, static_cast<R*>(scratch),
+                                                                             result, retired, f, finish);
+    }
     template <class R, class F> void reduce(int n, R* result, F f) {
         static_assert(R::width <= gpu::max_reduction_width);
         int blocks = gpu::blocks(n);
@@ -175,6 +221,7 @@ class Cuda {
     std::unique_ptr<Plans> plans;
     cudaStream_t stream{};
     void* scratch{};
+    unsigned* retired{}; // One counter per stream. Graph replays are ordered on this stream.
 };
 #endif
 

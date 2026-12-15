@@ -57,7 +57,7 @@ inline constexpr Field<int> integers[] = {
     TOGGLE(eliminate_fixed_variables, &scaling), OWNED(polish, equality_dual_polish_steps),
     OWNED(polish, equality_dual_projection_sweeps), OWNED(polish, equality_face_polish_steps),
     TOGGLE(equality_growth_hold, nullptr), OWNED(polish, feasibility_polish_sweeps),
-    TOGGLE(fuse_short_row_dual, nullptr), FIELD(inner_limit), OWNED(inner, inner_tolerance_update_interval),
+    TOGGLE(fuse_short_row_dual, nullptr), TOGGLE(fused_trial, nullptr), FIELD(inner_limit), OWNED(inner, inner_tolerance_update_interval),
     FIELD(joint_polish_steps), FIELD(lanczos_steps), FIELD(min_weight_epoch),
     OWNED(polish, multiplier_fit_stall_checks), OWNED(polish, multiplier_fit_sweeps),
     TOGGLE(original_complementarity, &convergence), TOGGLE(original_coordinate_stop, &convergence),
