@@ -170,7 +170,8 @@ enum class EqualityAcceptance {
     slack_repair,
     product_face,
     linear_restoration,
-    curvature_refit
+    curvature_refit,
+    quadratic_refinement
 };
 enum class Status {
     stationary,
@@ -233,6 +234,7 @@ struct Result {
     std::int64_t joint_polish_attempts = 0, joint_polish_iterations = 0;
     std::int64_t polish_attempts = 0, polish_passes = 0;
     std::int64_t product_attempts = 0, linear_attempts = 0, sparse_solves = 0;
+    std::int64_t quadratic_refinements = 0;
     std::int64_t curvature_attempts = 0, curvature_moves = 0, curvature_refits = 0;
     double host_audit_seconds = 0, host_fit_seconds = 0, host_restore_seconds = 0, host_joint_seconds = 0;
     std::vector<OuterSample> outer_trace;

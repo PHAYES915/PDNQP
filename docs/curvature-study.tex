@@ -143,4 +143,35 @@ Use an 80 GB H100, double precision, one-hour limits, identical original-coordin
 \bibitem{fw} S. Lacoste-Julien. \href{https://arxiv.org/abs/1607.00345}{Convergence Rate of Frank-Wolfe for Non-Convex Objectives}, 2016.
 \bibitem{qplib} \href{https://qplib.zib.de/instances.html}{QPLIB}. Instances 0018, 0343, 2712, 2761, 8505 and 8777.
 \end{thebibliography}\endgroup
+\newpage
+\tagline{FOLLOW-UP \quad / \quad 16 DECEMBER 2026 \quad / \quad LOCAL CPU}
+\head{8\quad Recovering stationarity after feasibility}
+On a finite box, the projected residual satisfies
+\[
+ \norm{x-\Pi_{[\ell,u]}(x-g)}\le \norm{u-\ell}
+ \qquad\text{for any }x\in[\ell,u]\text{ and any gradient }g.
+\]
+When the allowed threshold exceeds the box diameter the dual test contains no information about stationarity. A multiplier from a linear subproblem also corresponds to the previous gradient. It can be particularly inaccurate after an interior line-search step.
+
+\textbf{Revised method.} For equality restoration, use a feasible point from the linearization as a seed, then recompute $Qx+c$ during damped primal--dual barrier steps to estimate the bound face. On free variables $F$, solve the quadratic correction equations
+\[
+\begin{bmatrix}Q_{FF}/s&A_F^\top\\ A_F&-\delta I\end{bmatrix}
+\binom{\Delta x_F}{\Delta\lambda/s}
+=-\binom{(Qx+c+A^\top\lambda)_F/s}{Ax-b}.
+\]
+Here $A$ contains only equalities, $s>0$ scales curvature and $\delta$ regularizes the multiplier displacement. The preconditioner replaces $Q_{FF}/s$ by the identity. GMRES solves the resulting reduced primal equation. Primal violations and gradient signs determine which bounds to fix or release. We check both raw residuals before accepting the correction. For an already feasible point, we also require no increase in objective. If the dual gate is vacuous, the solver can attempt this refinement on a nominally accepted point. Failure preserves the incumbent.
+
+\begin{center}\small
+\begin{tabular}{lrrr}
+\toprule
+Cold start & Primal error & Projected error & Free gradient norm\\
+\midrule
+NCVXQP3 & $2.55\times10^{-9}$ & $1.16\times10^{-7}$ & $1.16\times10^{-7}$\\
+NCVXQP9 & $3.03\times10^{-8}$ & $6.12\times10^{-7}$ & $6.12\times10^{-7}$\\
+\bottomrule
+\end{tabular}
+\end{center}
+The revised C++ solver passed the absolute audit on all nine NCVXQP cases from cold starts under a 22-second CPU limit per model. The largest projected error was $4.74\times10^{-5}$ on NCVXQP6. On the 66 transfer examples, the same 57 passed the standard test. The absolute count increased from 24 to 25 through QPLIB 8777. The paired rerun used 10 seconds and 35,000 passes per arm. These are first-order checks. Local minimality and GPU performance remain open.
+
+\textbf{Why fitting multipliers alone fails on LEUVEN4.} For a column $j$ that occurs only in inequalities with slack above $\epsilon$, the absolute sign and minimum-complementarity gates imply $|\lambda_i|\le\epsilon$ on its support. Thus $|(A^\top\lambda)_j|\le\epsilon\sum_i|A_{ij}|$. At the 22-second point, column 388 (zero-based) had objective gradient $-8117.27$ and maximum possible multiplier contribution $0.00893$ at $\epsilon=10^{-4}$. It was well inside its bounds. A successful correction must change the primal point. The mixed-constraint case remains unresolved.
 \end{document}

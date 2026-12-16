@@ -896,11 +896,16 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         }
     }
     if (!full_kkt_verified && result.equality_acceptance == EqualityAcceptance::none) read_iterate();
-    const auto original_qx = original.Q.multiply(result.x);
+    auto original_qx = original.Q.multiply(result.x);
     if (!full_kkt_verified)
         result.residuals =
             residuals_from_products(original, result.x, result.lambda, original.A.multiply(result.x),
                                     original_qx, original.A.transpose().multiply(result.lambda));
+    if (!reduction && result.equality_acceptance != EqualityAcceptance::quadratic_refinement) {
+        refine_saturated_point(full, s, budget, result);
+        if (result.equality_acceptance == EqualityAcceptance::quadratic_refinement)
+            original_qx = original.Q.multiply(result.x);
+    }
     result.objective = original.constant;
     for (int i = 0; i < n; ++i) result.objective += result.x[i] * (0.5 * original_qx[i] + original.c[i]);
     result.inner_iterations = budget.accepted;

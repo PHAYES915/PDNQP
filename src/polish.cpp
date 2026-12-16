@@ -250,7 +250,8 @@ EqualityAcceptance try_corrections(const Problem& p, Start& trial, const Setting
                                                      : EqualityAcceptance::feasibility_polish;
         if (!r.linear_attempts && s.feasibility_polish_sweeps >= 4 &&
             linear_restoration(p,s,budget,r,trial))
-            return EqualityAcceptance::linear_restoration;
+            return r.quadratic_refinements ? EqualityAcceptance::quadratic_refinement
+                                            : EqualityAcceptance::linear_restoration;
     }
     return EqualityAcceptance::none;
 }

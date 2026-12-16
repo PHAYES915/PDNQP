@@ -39,7 +39,7 @@ def compare(before, after, out, backend):
                 row.update(absolute_kkt(model, point, case["tol"]))
                 stats = json.loads((out / name / arm / "result.json").read_bytes())
                 for key in ("equality_acceptance", "host_correction_seconds", "product_attempts",
-                            "linear_attempts", "sparse_solves", "curvature_attempts",
+                            "linear_attempts", "quadratic_refinements", "sparse_solves", "curvature_attempts",
                             "curvature_moves", "curvature_refits"):
                     row[key] = stats.get(key, 0)
             except Exception as exc:

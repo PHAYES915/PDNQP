@@ -56,6 +56,8 @@ The new product and linear restoration stages use sparse host factorizations on 
 
 The standard acceptance test scales with the data. Use [the absolute audit](benchmarks/curvature_audit.py) to record raw projected stationarity and primal, sign and complementarity errors separately. A scaled pass can have substantial absolute error.
 
+The [stationarity follow-up](benchmark-results/stationarity/README.md) adds an absolute check to linear restoration when the absolute tolerance is positive. If the tentative solution misses that check, the solver recomputes the quadratic gradient, identifies active bounds with primal–dual barrier steps, and solves the reduced quadratic equations with preconditioned GMRES. A finite-box equality problem can also trigger this correction after a nominal pass if the dual tolerance covers the entire box width. An unsuccessful optional refinement leaves the prior point intact. The CLI reports `quadratic_refinement` on acceptance. No new solver settings are needed.
+
 ### Following one outer update
 
 1. [Algorithm 3](src/outer_solver.cpp) starts or resumes a subproblem. Changed penalties require fresh equilibration. The Ruiz sweeps measure the same scaled entries that the final pass writes into the existing CSR storage.

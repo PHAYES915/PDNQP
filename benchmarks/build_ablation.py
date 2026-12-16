@@ -26,7 +26,8 @@ def variant(name, unit, edits):
 
 def build():
     no_product = [("if (product_face(full,", "if (false && product_face(full,")]
-    no_linear = [("const bool persistent = ", "const bool persistent = false && ")]
+    no_linear = [("const bool persistent = ", "const bool persistent = false && "),
+                 ("refine_saturated_point(full,", "if (false) refine_saturated_point(full,")]
     no_exchange = [("if (try_exchange_face(full,", "if (false && try_exchange_face(full,")]
     no_curvature = [("curvature_refit(p,", "false && curvature_refit(p,")]
     no_lp = [("linear_restoration(p,", "false && linear_restoration(p,")]

@@ -38,6 +38,7 @@ const char* acceptance_name(pdnqp::EqualityAcceptance acceptance) {
     case A::product_face: return "product_face";
     case A::linear_restoration: return "linear_restoration";
     case A::curvature_refit: return "curvature_refit";
+    case A::quadratic_refinement: return "quadratic_refinement";
     default: return "none";
     }
 }

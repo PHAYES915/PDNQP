@@ -105,49 +105,91 @@ void test_exchange_face(Backend backend) {
 
 void test_face_repairs(Backend backend) {
     Settings s;
-    s.abs_tol=s.rel_tol=1e-5;
-    s.feasibility_polish_sweeps=256;
-    s.multiplier_fit_sweeps=128;
-    s.active_set_fit=1;
-    auto product=make(3,{{0,1,3},{1,0,3}}, {0,0,0},2,
-                      {{0,0,2},{0,2,1},{1,1,1},{1,2,-1}},{0,2},2,{0,0,-infinity},{infinity,infinity,infinity});
-    auto r=solve(product,s,backend);
-    check(r.equality_acceptance==EqualityAcceptance::product_face && r.objective==0 &&
-          r.sparse_solves==1 && r.residuals.passes(s),"product face reaches the lower bound");
-    Start warm{{1,1,1},{0,0}};
-    auto limited=s;
-    limited.kkt_pass_limit=1;
-    check(!solve(product,limited,backend,warm).product_attempts,"respect warm starts and budget");
-    auto invalid=product;
-    invalid.Q.values[0]=invalid.Q.values[1]=-3;
-    Budget budget{Clock::now(),infinity,1000};
-    Start trial=warm;
+    s.abs_tol = s.rel_tol = 1e-5;
+    s.feasibility_polish_sweeps = 256;
+    s.multiplier_fit_sweeps = 128;
+    s.active_set_fit = 1;
+    auto product =
+        make(3, {{0, 1, 3}, {1, 0, 3}}, {0, 0, 0}, 2, {{0, 0, 2}, {0, 2, 1}, {1, 1, 1}, {1, 2, -1}}, {0, 2},
+             2, {0, 0, -infinity}, {infinity, infinity, infinity});
+    auto r = solve(product, s, backend);
+    check(r.equality_acceptance == EqualityAcceptance::product_face && r.objective == 0 &&
+              r.sparse_solves == 1 && r.residuals.passes(s),
+          "product face reaches the lower bound");
+    Start warm{{1, 1, 1}, {0, 0}};
+    auto limited = s;
+    limited.kkt_pass_limit = 1;
+    check(!solve(product, limited, backend, warm).product_attempts, "respect warm starts and budget");
+    auto invalid = product;
+    invalid.Q.values[0] = invalid.Q.values[1] = -3;
+    Budget budget{Clock::now(), infinity, 1000};
+    Start trial = warm;
     Result stats;
-    check(!product_face(invalid,s,budget,stats,trial)&&trial.x==warm.x,"reject negative products");
-    invalid=product;
-    invalid.b={1,-5};
-    check(!product_face(invalid,s,budget,stats,trial)&&trial.x==warm.x,"infeasible face cannot replace the iterate");
+    check(!product_face(invalid, s, budget, stats, trial) && trial.x == warm.x, "reject negative products");
+    invalid = product;
+    invalid.b = {1, -5};
+    check(!product_face(invalid, s, budget, stats, trial) && trial.x == warm.x,
+          "infeasible face cannot replace the iterate");
 
-    auto box=make(2,{{0,0,-4}},{1,2},1,{{0,0,1},{0,1,1}},{1},1,{0,0},{1,1});
-    trial={{0,0},{0}};
-    check(linear_restoration(box,s,budget,stats,trial)&&trial.x[0]>.99&&
-          evaluate(box,trial.x,trial.lambda).passes(s),"bounded linear restoration and quadratic line search");
-    auto weighted=make(2,{{0,0,-1},{1,1,-1}},{0,0},1,{{0,0,2},{0,1,1}},{0},1,{-1,-1},{1,1});
-    trial={{0,0},{0}};
-    check(curvature_refit(weighted,s,budget,stats,trial)&&std::abs(trial.x[1])==1&&
-          evaluate(weighted,trial.x,trial.lambda).passes(s),"weighted exchange with diagonal Q");
-    auto circuit=make(3,{{0,0,-1}},{0,0,0},2,{{0,0,1},{0,1,1},{1,0,1},{1,2,1}},{0,0},2,
-                      {-1,-1,-1},{1,1,1});
-    trial={{0,0,0},{0,0}};
-    check(curvature_refit(circuit,s,budget,stats,trial)&&std::abs(trial.x[0])==1&&
-          evaluate(circuit,trial.x,trial.lambda).passes(s),"three-column equality cancellation");
-    auto mixed=make(1,{{0,0,-2}},{0},1,{{0,0,-1}},{-.75},0,{0},{1});
-    trial={{.15},{0}};
-    Budget short_run{Clock::now(),infinity,4};
-    check(!curvature_refit(mixed,s,short_run,stats,trial)&&trial.x[0]==.15&&trial.lambda[0]==0&&
-          short_run.passes<=4,"failed refit rolls back both components");
-    check(curvature_refit(mixed,s,budget,stats,trial)&&trial.x[0]==.75&&trial.lambda[0]<0&&
-          evaluate(mixed,trial.x,trial.lambda).passes(s),"slack-limited endpoint activates a signed multiplier");
+    auto box = make(2, {{0, 0, -4}}, {1, 2}, 1, {{0, 0, 1}, {0, 1, 1}}, {1}, 1, {0, 0}, {1, 1});
+    trial = {{0, 0}, {0}};
+    check(linear_restoration(box, s, budget, stats, trial) && trial.x[0] > .99 &&
+              evaluate(box, trial.x, trial.lambda).passes(s),
+          "bounded linear restoration and quadratic line search");
+    // A large common linear term is constant on x0+x1=1. It makes the
+    // relative threshold wider than the entire box, but the true minimizer
+    // and both free-variable stationarity equations remain well determined.
+    auto shifted =
+        make(2, {{0, 0, 2}, {1, 1, 2}}, {-1e6, -1e6 + .4}, 1, {{0, 0, 1}, {0, 1, 1}}, {1}, 1, {0, 0}, {1, 1});
+    trial = {{0, 0}, {0}};
+    check(linear_restoration(shifted, s, budget, stats, trial) && std::abs(trial.x[0] - .6) < s.abs_tol &&
+              std::abs(trial.x[1] - .4) < s.abs_tol && std::abs(trial.lambda[0] - 999998.8) < s.abs_tol &&
+              evaluate(shifted, trial.x, trial.lambda).passes(s.abs_tol, 0),
+          "verify raw QP stationarity even when the relative gate cannot fail");
+    Result incumbent;
+    incumbent.x = {.5, .5};
+    incumbent.lambda = {999999.};
+    incumbent.status = Status::stationary;
+    incumbent.outer_calls = 1;
+    incumbent.residuals = evaluate(shifted, incumbent.x, incumbent.lambda);
+    check(incumbent.residuals.passes(s) && incumbent.residuals.stationarity > .3,
+          "shifted objective exposes projection saturation");
+    Budget capped{Clock::now(), infinity, 5};
+    refine_saturated_point(shifted, s, capped, incumbent);
+    check(incumbent.x[0] == .5 && incumbent.lambda[0] == 999999. && capped.passes <= 5,
+          "preserve the incumbent on a truncated refinement");
+    incumbent.linear_attempts = 0;
+    Budget fresh{Clock::now(), infinity, 1000};
+    refine_saturated_point(shifted, s, fresh, incumbent);
+    check(incumbent.equality_acceptance == EqualityAcceptance::quadratic_refinement &&
+              evaluate(shifted, incumbent.x, incumbent.lambda).passes(s.abs_tol, 0),
+          "a saturated nominal pass triggers an absolute correction");
+    trial = {{0, 0}, {0}};
+    Budget exhausted{Clock::now(), infinity, 5};
+    check(!linear_restoration(shifted, s, exhausted, stats, trial) && exhausted.passes <= 5 &&
+              trial.x == Vector({0, 0}) && trial.lambda == Vector({0}),
+          "incomplete correction preserves both vectors");
+    auto weighted =
+        make(2, {{0, 0, -1}, {1, 1, -1}}, {0, 0}, 1, {{0, 0, 2}, {0, 1, 1}}, {0}, 1, {-1, -1}, {1, 1});
+    trial = {{0, 0}, {0}};
+    check(curvature_refit(weighted, s, budget, stats, trial) && std::abs(trial.x[1]) == 1 &&
+              evaluate(weighted, trial.x, trial.lambda).passes(s),
+          "weighted exchange with diagonal Q");
+    auto circuit = make(3, {{0, 0, -1}}, {0, 0, 0}, 2, {{0, 0, 1}, {0, 1, 1}, {1, 0, 1}, {1, 2, 1}}, {0, 0},
+                        2, {-1, -1, -1}, {1, 1, 1});
+    trial = {{0, 0, 0}, {0, 0}};
+    check(curvature_refit(circuit, s, budget, stats, trial) && std::abs(trial.x[0]) == 1 &&
+              evaluate(circuit, trial.x, trial.lambda).passes(s),
+          "three-column equality cancellation");
+    auto mixed = make(1, {{0, 0, -2}}, {0}, 1, {{0, 0, -1}}, {-.75}, 0, {0}, {1});
+    trial = {{.15}, {0}};
+    Budget short_run{Clock::now(), infinity, 4};
+    check(!curvature_refit(mixed, s, short_run, stats, trial) && trial.x[0] == .15 && trial.lambda[0] == 0 &&
+              short_run.passes <= 4,
+          "failed refit rolls back both components");
+    check(curvature_refit(mixed, s, budget, stats, trial) && trial.x[0] == .75 && trial.lambda[0] < 0 &&
+              evaluate(mixed, trial.x, trial.lambda).passes(s),
+          "slack-limited endpoint activates a signed multiplier");
 }
 
 void test_first_inner_average() {

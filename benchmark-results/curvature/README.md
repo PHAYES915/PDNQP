@@ -1,5 +1,7 @@
 # Structural correction diagnostics
 
+The original study used commit `e5a3416`. Use that revision to reproduce the historical ablation. The [stationarity follow-up](../stationarity/README.md) covers the subsequent changes.
+
 The [research note](../../docs/curvature-study.pdf) reports the frozen local tests. The earlier [screening study](findings.md) used offline Python trial points. Use the following files for the subsequent C++ implementation.
 
 | Data | Scope |
@@ -17,6 +19,6 @@ The ablation arms start with optional terminal polishing disabled, then restore 
 
 From the project root, build Release with CMake and MinGW Makefiles in `build/curvature/cpu`. Use Python with NumPy and SciPy, one BLAS thread per process. Run `python benchmarks/build_ablation.py` then `python benchmarks/ablate.py`. The builder edits separate temporary translation units under the build directory. It fails if the expected ablation locations have changed. Rebuild the Release objects before rebuilding variants.
 
-For the holdout, use [the public QPLIB listing](https://qplib.zib.de/instances.html). The six files in `benchmarks/curvature_holdout.py` are QCL minimization problems with indefinite objectives. Put their matching qplib and sol files under `build/curvature/holdout`. Both are present in this workspace. Run `python benchmarks/curvature_holdout.py` and `python benchmarks/ablate.py --holdout`. Each exported model has a digest and provenance entry. No starting point from the reference solution enters the solver. Two cases resemble CUTEst families. The synthetic results are sensitive to the chosen distribution.
+For the holdout, use [the public QPLIB listing](https://qplib.zib.de/instances.html). The six files in `benchmarks/curvature_holdout.py` are QCL minimization problems with indefinite objectives. Put their matching qplib and sol files under `build/curvature/holdout`. Download both formats from QPLIB. Run `python benchmarks/curvature_holdout.py` and `python benchmarks/ablate.py --holdout`. Each exported model has a digest and provenance entry. No starting point from the reference solution enters the solver. Two cases resemble CUTEst families. The synthetic results are sensitive to the chosen distribution.
 
-Run `python benchmarks/timing_audit.py` with the saved job 4941657 files available. The ablation and holdout are short concurrent CPU diagnostics. The original sweep used an L40S and different limits from the paper. No H100 comparison is implied.
+Run `python benchmarks/timing_audit.py` with the saved job 4941657 files available. Recomputing historical point residuals and structural screens also requires the original solution vectors, which are omitted from Git. The ablation and holdout are short concurrent CPU diagnostics. The original sweep used an L40S and different limits from the paper. No H100 comparison is implied.

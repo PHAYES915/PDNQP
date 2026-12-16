@@ -70,6 +70,7 @@ bool polish_active_face(const Problem&, Start&, const Settings&, Budget&, std::i
 bool try_exchange_face(const Problem&, const Settings&, Budget&, Result&, Start&);
 bool product_face(const Problem&, const Settings&, Budget&, Result&, Start&);
 bool linear_restoration(const Problem&, const Settings&, Budget&, Result&, Start&);
+void refine_saturated_point(const Problem&, const Settings&, Budget&, Result&);
 bool curvature_refit(const Problem&, const Settings&, Budget&, Result&, Start&);
 EqualityAcceptance try_corrections(const Problem&, Start&, const Settings&, Budget&, Result&, OuterSample*,
                                    double dual_ratio, bool fit, bool joint, bool restore, bool shared);
