@@ -1,6 +1,6 @@
 # PDNQP file dependencies
 
-24 solver files · 3 test files · 56 direct project includes
+26 solver files · 3 test files · 61 direct project includes
 
 The first two graphs follow each file's quoted `#include` directives. Arrows point from a file to a header it includes. They omit system headers. The [CMake graph](#build-targets) shows where the compiled implementations enter the build.
 
@@ -34,6 +34,13 @@ flowchart LR
     n21["polish.cpp"]:::unit
     n22["problem.cpp"]:::unit
     n23["scaling.cpp"]:::unit
+    n24["face_repair.cpp"]:::unit
+    n25["curvature.cpp"]:::unit
+    n24 --> n20
+    n24 --> n9
+    n25 --> n20
+    n25 --> n8
+    n25 --> n9
     n0 --> n1
     n2 --> n1
     n3 --> n4
@@ -123,7 +130,7 @@ flowchart LR
 
 ## Build targets
 
-[The build definition](../CMakeLists.txt) compiles six C++ translation units into `pdnqp` by default. With `PDNQP_CUDA=ON`, the build also compiles `cuda_kernels.cu` and uses the CUDA compiler for `inner_solver.cpp` and `outer_solver.cpp`. All three test executables require `BUILD_TESTING`. The CUDA sparse-product test additionally requires CUDA.
+[The build definition](../CMakeLists.txt) compiles eight C++ translation units into `pdnqp` by default. With `PDNQP_CUDA=ON`, the build also compiles `cuda_kernels.cu` and uses the CUDA compiler for `inner_solver.cpp` and `outer_solver.cpp`. All three test executables require `BUILD_TESTING`. The CUDA sparse-product test additionally requires CUDA.
 
 ```mermaid
 flowchart LR
@@ -145,6 +152,12 @@ flowchart LR
     n15["CUDA::cusparse"]:::gpu
     n16["pdnqp-fused-trial-tests"]:::unit
     n17["fused_trial_tests.cpp"]:::unit
+    n18["face_repair.cpp"]:::unit
+    n19["curvature.cpp"]:::unit
+    n20["Eigen sparse headers"]:::header
+    n2 -->|compiles| n18
+    n2 -->|compiles| n19
+    n18 --> n20
     n16 -->|compiles| n17
     n16 -->|links| n2
     n0 -->|compiles| n1
@@ -182,8 +195,10 @@ The last column lists the source files that include each header directly or thro
 | [`src/certificates.hpp`](../src/certificates.hpp) | Checks candidate infeasibility certificates. | `outer_solver.cpp` |
 | [`src/cuda_kernels.cu`](../src/cuda_kernels.cu) | Implements CUDA operations and sparse products with cuSPARSE. | — |
 | [`src/equality_face.hpp`](../src/equality_face.hpp) | Refines candidates on equality faces. | `outer_solver.cpp`, `solver_tests.cpp` |
+| [`src/curvature.cpp`](../src/curvature.cpp) | Searches feasible endpoints and refits active multipliers. | — |
+| [`src/face_repair.cpp`](../src/face_repair.cpp) | Solves product faces and bounded linearizations using sparse host factorizations. | — |
 | [`src/equality_polish.cpp`](../src/equality_polish.cpp) | Fits multipliers and restores equality feasibility. | — |
-| [`src/equality_polish.hpp`](../src/equality_polish.hpp) | Declares multiplier fitting, projection and equality restoration. | `equality_polish.cpp`, `outer_solver.cpp`, `polish.cpp`, `solver_tests.cpp` |
+| [`src/equality_polish.hpp`](../src/equality_polish.hpp) | Declares multiplier fitting, projection and equality restoration. | `equality_polish.cpp`, `outer_solver.cpp`, `curvature.cpp`, `polish.cpp`, `solver_tests.cpp` |
 | [`src/execution.hpp`](../src/execution.hpp) | Provides CPU and CUDA operations, row reductions and stable arena storage. | `cuda_kernels.cu`, `inner_solver.cpp`, `outer_solver.cpp`, `cuda_spmv_tests.cu`, `solver_tests.cpp` |
 | [`src/inner_solver.cpp`](../src/inner_solver.cpp) | Solves the inner subproblems and manages step sizes and restarts. | — |
 | [`src/inner_solver.hpp`](../src/inner_solver.hpp) | Defines the inner iterates, trial and restart state, and graph handles. | `inner_solver.cpp`, `outer_solver.cpp`, `cuda_spmv_tests.cu`, `solver_tests.cpp` |
@@ -194,9 +209,9 @@ The last column lists the source files that include each header directly or thro
 | [`src/outer_solver.cpp`](../src/outer_solver.cpp) | Handles presolve, multiplier updates, penalty decisions and convergence. | — |
 | [`src/policies.hpp`](../src/policies.hpp) | Defines numeric fields, switch domains and automatic policy ownership. | `main.cpp`, `problem.cpp`, `solver_tests.cpp` |
 | [`src/polish.cpp`](../src/polish.cpp) | Implements the shared correction schedule and joint polishing. | — |
-| [`src/polish.hpp`](../src/polish.hpp) | Declares correction scheduling and polishing interfaces. | `outer_solver.cpp`, `polish.cpp`, `solver_tests.cpp` |
+| [`src/polish.hpp`](../src/polish.hpp) | Declares correction scheduling and polishing interfaces. | `outer_solver.cpp`, `curvature.cpp`, `face_repair.cpp`, `polish.cpp`, `solver_tests.cpp` |
 | [`src/problem.cpp`](../src/problem.cpp) | Reads and validates models, resolves the five policies and evaluates residuals. | — |
-| [`src/residuals.hpp`](../src/residuals.hpp) | Declares residual evaluation from cached products. | `equality_polish.cpp`, `outer_solver.cpp`, `polish.cpp`, `problem.cpp`, `solver_tests.cpp` |
+| [`src/residuals.hpp`](../src/residuals.hpp) | Declares residual evaluation from cached products. | `equality_polish.cpp`, `outer_solver.cpp`, `curvature.cpp`, `face_repair.cpp`, `polish.cpp`, `problem.cpp`, `solver_tests.cpp` |
 | [`src/scaling.cpp`](../src/scaling.cpp) | Scales the problem and estimates the proximal shift. | — |
 | [`src/scaling.hpp`](../src/scaling.hpp) | Declares the scaled problem and scaling routine. | `inner_solver.cpp`, `outer_solver.cpp`, `scaling.cpp`, `cuda_spmv_tests.cu`, `solver_tests.cpp` |
 | [`include/pdnqp/solver.hpp`](../include/pdnqp/solver.hpp) | Defines the public model, settings, solve interface and results. | `cuda_kernels.cu`, `equality_polish.cpp`, `inner_solver.cpp`, `main.cpp`, `outer_solver.cpp`, `polish.cpp`, `problem.cpp`, `scaling.cpp`, `cuda_spmv_tests.cu`, `fused_trial_tests.cpp`, `solver_tests.cpp` |

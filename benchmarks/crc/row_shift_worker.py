@@ -14,7 +14,7 @@ from time import monotonic
 
 def main():
     panel = sys.argv[1] if len(sys.argv) == 2 else "paired"
-    if panel not in ("exchange", "paired", "followup", "kernels", *FUSION_PANELS, "joint-smoke", "joint-trace",
+    if panel not in ("curvature", "standard-sweep", "exchange", "paired", "followup", "kernels", *FUSION_PANELS, "joint-smoke", "joint-trace",
                      "joint-time", "joint-standard", "joint-high", "audit-target", *REVIEW_PANELS) or len(sys.argv) > 2:
         raise ValueError("Unknown GPU panel")
     # The CRC task launcher can block SIGCHLD. CMake's compiler probes rely on it.
@@ -62,11 +62,23 @@ def main():
             "--output-on-failure", "--timeout", "60")
     run("ctest", "--test-dir", build, "--output-on-failure", "--timeout", "60",
         *(["-E", "^fused-trial-cuda$"] if panel in FUSION_PANELS else []), timeout=190)
-    if panel == "exchange":
+    if panel == "standard-sweep":
+        import json
+        from time import time
+        from standard_sweep import inputs, sweep
+        cases = inputs()
+        if cases != json.loads((root / "panels.json").read_text())[panel]:
+            raise ValueError("Frozen sweep manifest mismatch")
+        end = float(os.environ.get("SLURM_JOB_END_TIME", time() + 2040))
+        deadline = min(start + 1920, monotonic() + end - time() - 90)
+        sweep(solver, out, cases, deadline)
+        return
+    if panel in ("exchange","curvature"):
         compile_solver(root / "before", temp / "before", "OFF")
         reference = temp / "before/pdnqp-solve"
         print("baseline", hashlib.sha256(reference.read_bytes()).hexdigest())
-        run(sys.executable, "-u", root / "benchmarks/crc/exchange.py", reference, solver, out, "cuda", timeout=150)
+        run(sys.executable, "-u", root / "benchmarks/crc" / (panel+".py"), reference, solver, out, "cuda",
+            timeout=480 if panel=="curvature" else 150)
         print(f"VERIFIED {out.name} {monotonic()-start:.1f}s", flush=True)
         return
     if panel in FUSION_PANELS:

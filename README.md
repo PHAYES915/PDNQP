@@ -7,7 +7,7 @@ This library seeks a first-order stationary point of a sparse, box-constrained q
 The [second solver review](benchmarks/crc/review_6913027.md) describes the optional correction pipeline,
 row-window fixes, CUDA mass reductions, and the CPU comparisons against the earlier settings.
 
-The CPU build requires a C++17 compiler and CMake 3.22 or later. Run these commands from the project root.
+The CPU build requires a C++17 compiler, CMake 3.22 or later and Eigen 3.4 headers. CMake uses an installed Eigen package when available. Otherwise it obtains a SHA-256-pinned Eigen 3.4.0 archive from the source root or GitLab. For an offline build put `eigen-3.4.0.tar.gz` beside `CMakeLists.txt`. Run these commands from the project root.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -41,7 +41,20 @@ Start with [the public interface](include/pdnqp/solver.hpp) and [the dependency 
 | Inner steps or restarts | [InnerSolver](src/inner_solver.cpp) | A continuation preserves the epoch, averages and check clocks. Only accepted steps advance the clocks. |
 | CUDA execution | [Execution primitives](src/execution.hpp) and [sparse kernels](src/cuda_kernels.cu) | Graph replay requires stable addresses. Primal mass updates must finish before dual rows read them. |
 | Terminal corrections | [Polishing](src/polish.cpp), [equality fitting](src/equality_polish.cpp) and [work budget](src/budget.hpp) | Work on a private point. Reserve enough work to verify it before committing. |
+| Experimental structural corrections | [Face repair](src/face_repair.cpp) and [curvature search](src/curvature.cpp) | Try product faces, bounded linearizations, sparse endpoint moves and active multiplier fits. |
 | Counters or traces | [Work metrics](src/metrics.hpp) and [CLI output](src/main.cpp) | Only cumulative work carries across a presolve retry. The final point belongs to the last attempt. |
+
+### Scope of the experimental corrections
+
+These heuristics were developed on CUTEst, including its BLOCKQP, A-series, NCVXQP and LEUVEN families. Their coverage on that collection is development evidence. See the [research note](docs/curvature-study.tex) for the ablation and transfer tests. The default manual profile leaves these stages off. Automatic polishing enables them through the existing restoration and fitting allowances.
+
+The new product and linear restoration stages use sparse host factorizations on both backends. The hybrid algorithm therefore differs from a factorization-free PDNQP run. Report `sparse_solves`, `host_correction_seconds` and elapsed time alongside `kkt_passes`. A solve step consumes one unit of the pass budget even though a factorization can cost far more than a matrix product.
+
+- On cold equality problems, a disjoint nonnegative product objective permits a trial with one zero per pair. The solver can pin violated bounds and retry. A rejected face leaves the original solve available.
+- For persistent equality infeasibility in a finite box, the solver first tries its existing restoration. On failure it can solve successive linearizations with a primal-dual Newton method, minimizing the quadratic on feasible segments.
+- After failed multiplier fitting, a sparse curvature search checks both finite endpoints and refits multipliers on the new active set. A failed check discards the private point.
+
+The standard acceptance test scales with the data. Use [the absolute audit](benchmarks/curvature_audit.py) to record raw projected stationarity and primal, sign and complementarity errors separately. A scaled pass can have substantial absolute error.
 
 ### Following one outer update
 

@@ -1,0 +1,108 @@
+model,prior,finding,trial,original_objective,objective_decrease,within_tolerance,short_direction,projected_direction
+A0ENDNDL,KKT,Product face,Product face with sparse LU,0.0,0.0,True,False,
+A0ENINDL,KKT,Product face,Product face with sparse LU,0.0,0.0,True,False,
+A0ENSNDL,KKT,Product face,Product face with LP,0.0,0.0,True,False,
+A0ESDNDL,KKT,Product face,Product face with sparse LU,0.0,0.0,True,False,
+A0ESINDL,KKT,Product face,Product face with sparse LU,0.0,0.0,True,False,
+A0ESSNDL,KKT,Product face,Product face with LP,0.0,0.0,True,False,
+A0NNDNDL,KKT,Product face,Product face with sparse LU,0.0,0.0,True,False,
+A0NNDNIL,KKT,Product face,Product face with sparse LU,3.4292700552986783,3.4292700552986783,True,False,
+A0NNDNSL,KKT,Product face,Product face with LP,0.0,0.0,True,False,
+A0NNSNSL,KKT,Product face,Product face with LP,0.0,0.0,True,False,
+A0NSDSDL,KKT,Product face,Product face with sparse LU,0.0,0.0,True,False,
+A0NSDSDS,KKT,Product face,Product face with LP,0.0,0.0,True,False,
+A0NSDSIL,F,Product face,Product face with sparse LU,2.0267354077868425,2.0267354077868425,True,False,
+A0NSDSSL,KKT,Product face,Product face with LP,0.0,0.0,True,False,
+A0NSSSSL,KKT,Product face,Product face with LP,0.0,0.0,True,False,
+A2ENDNDL,KKT,Product face,Product face with sparse LU,0.0003944162482928123,0.0003944162482928123,True,False,
+A2ENINDL,KKT,Product face,Product face with sparse LU,0.0003240296085107829,0.0003240296085107829,True,False,
+A2ENSNDL,KKT,Product face,Product face with LP,0.0002167763461451734,0.0002167763461451734,True,False,
+A2ESDNDL,KKT,Product face,Product face with sparse LU,0.0001635406057134201,0.0001635406057134201,True,False,
+A2ESINDL,KKT,Product face,Product face with sparse LU,0.0003330435292770537,0.0003330435292770537,True,False,
+A2ESSNDL,KKT,Product face,Product face with LP,2.0018841799320024e-06,2.0018841799320024e-06,True,False,
+A2NNDNDL,KKT,Product face,Product face with sparse LU,0.00021019694774879945,0.00021019694774879945,True,False,
+A2NNDNIL,KKT,Product face,Product face with sparse LU,36.40542512420412,36.40542512420412,True,False,
+A2NNDNSL,KKT,Product face,Product face with LP,5.124943568968547e-05,5.124943568968547e-05,True,False,
+A2NNSNSL,KKT,Product face,Product face with LP,4.0419389375745716e-06,4.0419389375745716e-06,True,False,
+A2NSDSDL,KKT,Product face,Product face with sparse LU,0.00018546868178740428,0.00018546868178740428,True,False,
+A2NSDSIL,F,Product face,Product face with sparse LU,2.971835677863982,2.971835677863982,True,False,
+A2NSDSSL,KKT,Product face,Product face with LP,1.5998722204539122e-06,1.5998722204539122e-06,True,False,
+A2NSSSSL,KKT,Product face,Product face with LP,1.5004319120192044e-06,1.5004319120192044e-06,True,False,
+A5ENDNDL,KKT,Product face,Product face with sparse LU,0.0002241833719265698,0.0002241833719265698,True,False,
+A5ENINDL,KKT,Product face,Product face with sparse LU,0.0004628318275244743,0.0004628318275244743,True,False,
+A5ENSNDL,KKT,Product face,Product face with LP,6.560364058018746e-05,6.560364058018746e-05,True,False,
+A5ESDNDL,KKT,Product face,Product face with sparse LU,0.00011493907514096675,0.00011493907514096675,True,False,
+A5ESINDL,KKT,Product face,Product face with sparse LU,0.0004954226367429644,0.0004954226367429644,True,False,
+A5ESSNDL,KKT,Product face,Product face with LP,1.2855872963167458e-05,1.2855872963167458e-05,True,False,
+A5NNDNDL,KKT,Product face,Product face with sparse LU,0.0008770002672023394,0.0008770002672023394,True,False,
+A5NNDNIL,KKT,Product face,Product face with sparse LU,30.236543250010897,30.236543250010897,True,False,
+A5NNDNSL,KKT,Product face,Product face with LP,2.3161834390524346e-05,2.3161834390524346e-05,True,False,
+A5NNSNSL,KKT,Product face,Product face with LP,1.7068251791654607e-05,1.7068251791654607e-05,True,False,
+A5NSDSDL,KKT,Product face,Product face with sparse LU,0.00022943782028913073,0.00022943782028913073,True,False,
+A5NSDSDM,KKT,Product face,Product face with LP,0.0,0.0,True,False,
+A5NSDSIL,KKT,Product face,Product face with sparse LU,1.6152897932355272,1.6152897932355272,True,False,
+A5NSDSSL,KKT,Product face,Product face with LP,1.081926299971201e-05,1.081926299971201e-05,True,False,
+A5NSSNSM,KKT,Product face,Product face with LP,0.0,0.0,True,False,
+A5NSSSSL,KKT,Product face,Product face with LP,4.996995272305106e-05,4.996995272305106e-05,True,False,
+BIGGSC4,KKT,Descent outside tolerance,unit_coupled,-24.496752023007208,0.003481768826706144,False,True,
+BLOCKQP1,KKT,Curvature only,,-4993.999999996178,,,True,True
+BLOCKQP2,KKT,Curvature only,,-4993.800335510116,,,False,True
+BLOCKQP3,KKT,Curvature only,,-2495.000000070137,,,True,True
+BLOCKQP4,KKT,No hit in sampled directions,,-2495.7992131548976,,,False,False
+BLOCKQP5,KKT,Curvature only,,-2495.000000070137,,,True,True
+BLOWEYA,KKT,No hit in sampled directions,,-2.004999999986793e-05,,,False,False
+BLOWEYB,KKT,No hit in sampled directions,,0.0007792123425518693,,,False,False
+BLOWEYC,KKT,No hit in sampled directions,,-3.0609983897535393,,,False,False
+CLEUVEN3,KKT,No hit in sampled directions,,4436227.821698945,,,False,False
+CLEUVEN4,KKT,No hit in sampled directions,,21931255.528506923,,,False,False
+CLEUVEN5,KKT,No hit in sampled directions,,4436227.821698945,,,False,False
+CLEUVEN6,KKT,No hit in sampled directions,,105392386.61903922,,,False,False
+FERRISDC,KKT,No hit in sampled directions,,0.0,,,False,False
+GOULDQP1,KKT,Curvature only,,-3485.2622053754326,,,True,True
+HATFLDH,KKT,Descent outside tolerance,unit_coupled,-24.496752023007208,0.003481768826706144,False,True,
+HS44,KKT,Descent within tolerance,unit_coupled,-14.99909059177244,0.00028451518690175703,True,True,
+HS44NEW,KKT,Descent within tolerance,unit_coupled,-14.99909059177244,0.00028451518690175703,True,True,
+LEUVEN2,KKT,Curvature only,,-14122544.70901325,,,False,True
+LEUVEN3,KKT,Descent within tolerance,unit_coupled,-9582830.230346333,2626498.2619440015,True,True,
+LEUVEN4,F,Descent outside tolerance,unit_coupled,-361216069.47800356,24144.634704470634,False,True,
+LEUVEN5,KKT,Descent within tolerance,unit_coupled,-9582830.230346333,2626498.2619440015,True,True,
+LEUVEN6,KKT,Descent within tolerance,unit_coupled,107828508.9343601,1152786.7481779903,True,True,
+LEUVEN7,KKT,Curvature only,,694.536070546889,,,True,False
+LINCONT,PI,Preserve certificate,,,,,False,
+MPC1,KKT,No hit in sampled directions,,-23290421.703818165,,,False,False
+MPC10,KKT,No hit in sampled directions,,-15033209.591579875,,,False,False
+MPC11,KKT,No hit in sampled directions,,-15029100.39980108,,,False,False
+MPC12,KKT,No hit in sampled directions,,-15033426.290599722,,,False,False
+MPC13,KKT,No hit in sampled directions,,-15032994.015443178,,,False,False
+MPC14,KKT,No hit in sampled directions,,-15033421.868852122,,,False,False
+MPC15,KKT,No hit in sampled directions,,-15032861.695349831,,,False,False
+MPC16,KKT,No hit in sampled directions,,-15032837.24755278,,,False,False
+MPC2,KKT,No hit in sampled directions,,-15033107.690792859,,,False,False
+MPC3,KKT,No hit in sampled directions,,-15029724.721711101,,,False,False
+MPC4,KKT,No hit in sampled directions,,-15033315.285436453,,,False,False
+MPC5,KKT,No hit in sampled directions,,-15033232.412643172,,,False,False
+MPC6,KKT,No hit in sampled directions,,-15033131.991100186,,,False,False
+MPC7,KKT,No hit in sampled directions,,-15033370.743046004,,,False,False
+MPC8,KKT,No hit in sampled directions,,-15033057.328227753,,,False,False
+MPC9,KKT,No hit in sampled directions,,-15032923.737785755,,,False,False
+NASH,PI,Preserve certificate,,,,,False,
+NCVXQP1,KKT,Descent within tolerance,unit_circuit,-7490535042.067232,184077.736825943,True,True,
+NCVXQP2,KKT,Descent within tolerance,unit_circuit,-5837293072.172373,7900.593603134155,True,True,
+NCVXQP3,F,Equality repair and line search,linear_oracle_3,-3006752956.2307177,1778232.9927043915,True,True,
+NCVXQP4,KKT,Descent within tolerance,unit_circuit,-9385727463.167791,8421.152770996094,True,True,
+NCVXQP5,KKT,Descent within tolerance,unit_weighted,-6629266654.720006,17675.327575683594,True,True,
+NCVXQP6,KKT,Descent within tolerance,unit_coupled,-3295767388.1293693,127335.18738937378,True,True,
+NCVXQP7,KKT,Curvature only,,-5191317004.163353,,,True,True
+NCVXQP8,KKT,Descent within tolerance,unit_circuit,-3562418023.5728416,29582.094883918762,True,True,
+NCVXQP9,F,Equality repair and line search,linear_oracle_3,-2097891011.5990574,5793822.923760653,True,True,
+PORTSNQP,KKT,Curvature only,,1.940009498660448,,,False,True
+QPNBAND,KKT,Curvature only,,-249997.25000000006,,,True,True
+QPNBLEND,KKT,Curvature only,,0.04962811450287569,,,False,True
+QPNBOEI1,KKT,Curvature only,,6777062.673702832,,,True,False
+QPNBOEI2,KKT,Projected descent,Active face projection,1622109.1549415397,1.7104885131055645,True,True,True
+QPNSTAIR,KKT,Curvature only,,5146035.499351277,,,True,True
+SOSQP1,KKT,No hit in sampled directions,,-0.11324225006560763,,,False,False
+SOSQP2,KKT,No hit in sampled directions,,-1248.5130252973422,,,False,False
+STATIC3,DI,Preserve certificate,,,,,True,
+STNQP1,KKT,Curvature only,,-311684.481234001,,,True,True
+STNQP2,KKT,Curvature only,,-574974.1834593466,,,True,True

@@ -1,0 +1,146 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.93in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,xcolor,hyperref}
+\definecolor{ink}{RGB}{19,58,87}
+\definecolor{accent}{RGB}{0,108,104}
+\hypersetup{colorlinks=true,linkcolor=ink,urlcolor=accent,citecolor=accent}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlength{\emergencystretch}{2em}
+\newcommand{\head}[1]{\section*{\color{ink}#1}}
+\newcommand{\tagline}[1]{\noindent{\small\color{accent}\sffamily\bfseries #1}\par}
+\newcommand{\R}{\mathbb R}
+\newcommand{\norm}[1]{\left\lVert #1\right\rVert_\infty}
+\begin{document}
+\tagline{PDNQP \quad / \quad RESEARCH NOTE \quad / \quad 15 DECEMBER 2026}
+{\LARGE\bfseries\color{ink} Structural corrections for\\nonconvex quadratic programming\par}
+{\large A development study of endpoint selection, feasibility and stationarity\par}
+\medskip
+\textbf{Question.} Can inexpensive structure tests improve the points returned by a GPU augmented Lagrangian solver? We study a C++ implementation based on Chen and Lu~\cite{pdnqp}. Several corrections perform sparse factorizations on the host. The resulting algorithm is hybrid. The experiments below do not establish a GPU speed advantage or priority for the mathematical ideas.
+
+\textbf{Development disclosure.} We selected the methods after inspecting CUTEst failures and the BLOCKQP family. The 107 cases are development data. Unless marked otherwise, the new results come from local CPU binaries. No result in this note uses a new GPU run.
+
+\head{1\quad Which point should the solver return?}
+Consider
+\[
+ \min_{\ell\le x\le u}\ f(x)=c_0+c^\top x+\tfrac12 x^\top Qx,
+ \qquad Ex=b,\quad Gx\ge h,\quad Q=Q^\top.
+\]
+For an equality-preserving direction $d$, let $[a,b_d]$ be the interval of steps respecting all bounds and inequalities at a feasible point. Along it,
+\[
+ f(x+td)-f(x)= t\,d^\top(Qx+c)+\tfrac12 t^2 d^\top Qd.
+\]
+If $d^\top Qd<0$ and the interval is bounded, concavity puts a minimum at an endpoint. Comparing both endpoints can accept a move whose initial slope is positive. A rule requiring a negative initial derivative would miss such a move. This elementary fact is consistent with classical indefinite active-set methods~\cite{gill}.
+
+\textbf{Exchange example.} For $E_i=E_j$, the direction $e_i-e_j$ preserves the equalities. If the inequality columns also agree, the move preserves every row. On a line $x_i+x_j=t$, a positive product term becomes $w x_i(t-x_i)$ and has second derivative $-2w$. An interior symmetric pair maximizes this contribution. A saddle diagnosis for a specific returned point requires inspecting its coordinates and other objective terms.
+
+On BLOCKQP1 the local legacy binary returned $4.999859$. Adding the cold exchange face solve returned $-4994.000000$ in nine charged passes with no outer updates. The published objective near $+5$ is consistent with the symmetric solution. Its rounded value alone does not establish the published iterate or its curvature.
+
+\textbf{Generalization.} We test proportional equality columns, coordinates absent from equalities, coupled pairs and a multi-row column canceled by one singleton pivot per occupied equality. The search checks row cancellation directly and limits motion by the box and inequality slack. A failed multiplier fit leaves the outer state intact.
+\newpage
+\tagline{STRUCTURE AND VERIFICATION}
+\head{2\quad Product faces and their limits}
+After substituting fixed zeros, suppose the nonconstant objective consists of disjoint terms
+\[
+ f(x)-c_0=\sum_{i=1}^k w_i u_i v_i,\qquad w_i>0,\quad u_i,v_i\ge0.
+\]
+Every exactly feasible point with one zero per pair attains the global lower bound $c_0$. Each nonzero partial derivative at that point belongs to an active lower bound and has the correct sign. Zero row multipliers then suffice. This is a complementarity structure~\cite{hall}. The certificate concerns exact feasibility. Our numerical results use explicitly stated tolerances.
+
+\textbf{Face selection.} When each member occurs in one equality, fix the member with smaller absolute single-row intercept $|b_r/A_{rj}|$ to zero. For the free matrix $B$, use a regularized minimum-norm solve
+\[
+ \begin{bmatrix}\rho I&B^\top\\B&-\rho I\end{bmatrix}
+ \binom{x_F}{y}=\binom{0}{b-A_{\rm fixed}x_{\rm fixed}}.
+\]
+Clip bound violations, pin newly blocked variables, and retry on the smaller face for up to four solves. Reject unsuccessful guesses. On the 45 CUTEst models that matched this structure the C++ implementation reached objective zero on all 45 under the standard test. Thirty took one sparse solve, nine took two, and six took three. Only 43 also met the absolute test below.
+
+\textbf{Counterexample.} Minimize $uv$ with $u-z=0$, $v-z=-1$, and $0\le u,v,z\le2$. The intercepts select $u=0$, implying $v=-1$. The other choice gives $(u,v,z)=(1,0,1)$, a global minimizer. The zero pattern is a heuristic even for one pair.
+
+\head{3\quad Feasibility before curvature}
+If $Ex\ne b$, any step with $Ed=0$ preserves the error. For persistent residuals in a finite box we first attempt the existing least-squares restoration. After failure, a primal-dual barrier iteration approximately minimizes $(Qx+c)^\top v$ over the box and equalities. The first vertex candidate restores feasibility. Subsequent moves use the feasible segment from $x$ to $v$. With $g=d^\top(Qx+c)$, $q=d^\top Qd$, $d=v-x$, choose
+\[
+ \alpha=\begin{cases}
+ \operatorname{clip}(-g/q,0,1)&q>0,\\
+ 1& q\le0,\ g+q/2<0,\\
+ 0&\text{otherwise}.
+ \end{cases}
+\]
+This is a bounded, inexact conditional-gradient refinement~\cite{fw}. We try at most eight linearizations and retain a verified point only if its objective does not exceed the starting value. No general convergence claim follows from this short local search.
+
+\textbf{Multiplier reconstruction.} Following an endpoint move, clear multipliers on slack rows and use the existing signed projections on the new face. Require nonpositive inequality multipliers and recheck feasibility, projected stationarity and complementarity. LEUVEN4 resisted this procedure in the local experiment.
+\newpage
+\tagline{EMPIRICAL RESULTS \quad / \quad LOCAL CPU}
+\head{4\quad Acceptance changes the conclusion}
+The benchmark checks residuals in the original coordinates, using absolute plus relative tolerances. With $A=[E^\top,G^\top]^\top$, $\lambda=(y,\eta)$ and $\eta\le0$, define
+\[
+ r_d=\norm{x-\Pi_{[\ell,u]}(x-Qx-c-A^\top\lambda)},\qquad
+ D=\max(1,\norm{Qx},\norm{c},\norm{A^\top\lambda}).
+\]
+At standard accuracy the dual gate is $r_d\le10^{-4}(1+D)$. It can become vacuous if this threshold exceeds the box diameter. Our separate absolute audit requires each of $r_d$, maximum original primal violation including bounds, positive multiplier violation and $\norm{\min((-\eta)_+,(Gx-h)_+)}$ to be at most $10^{-4}$. We also record maximum absolute slack--multiplier product and free-variable gradient. The absolute audit is sensitive to units and differs from the paper's rule.
+
+\begin{center}\small
+\begin{tabular}{lrrrr}
+\toprule
+Full candidate & Objective & Primal error & $r_d$ & Absolute pass\\
+\midrule
+A0NSDSIL & 0 & $5.03\times 10^{-9}$ & 0 & yes\\
+A2NSDSIL & 0 & $2.95\times 10^{-8}$ & 0 & yes\\
+NCVXQP3 & $-3.02348\times 10^9$ & $1.01\times 10^{-9}$ & 9.90 & no\\
+NCVXQP9 & $-2.11022\times 10^9$ & $1.34\times 10^{-8}$ & 9.90 & no\\
+LEUVEN4 & $-2.37861\times 10^8$ & 0.185 & 8139.5 & no\\
+\bottomrule
+\end{tabular}
+\end{center}
+The first four meet the standard test. The NCVXQP points have large free-variable gradients. They demonstrate feasibility recovery only. LEUVEN4 timed out.
+
+\head{5\quad Cumulative ablation}
+Each arm used the same five development targets and six controls. The controls were A0NNSNSL, BLOCKQP1, NCVXQP8, LEUVEN3, BIGGSC4 and HATFLDH. Each CPU solve had a limit of 35,000 charged passes or 10 seconds. Tracing was off. We ran three jobs concurrently with rotating order and one attempt per case. Totals include failed calls. Timing is diagnostic.
+\begin{center}\small
+\begin{tabular}{lrrr}
+\toprule
+Cumulative stage & Standard / 11 & Absolute / 11 & Solver seconds\\
+\midrule
+Optional terminal polishing off & 4 & 0 & 67.85\\
+Legacy polishing & 5 & 0 & 57.81\\
+Cold exchange & 5 & 1 & 57.03\\
+Linear restoration & 7 & 1 & 51.21\\
+Endpoint search with old multipliers & 7 & 1 & 51.36\\
+Active multiplier refit & 7 & 1 & 51.64\\
+Product face selection & 10 & 4 & 21.58\\
+\bottomrule
+\end{tabular}
+\end{center}
+One of the three incremental product successes is a control. Endpoint search and refitting added no successes in this panel. A charged factorization can cost much more than a matrix product. Pass counts alone do not measure relative speed.
+\newpage
+\tagline{TRANSFER AND COMPARABILITY}
+\head{6\quad Independent inputs}
+We compared the cold-exchange baseline with the full candidate on six continuous indefinite QPLIB cases with linear constraints~\cite{qplib} and 60 synthetic instances. Limits were 5 seconds and 35,000 passes. QPLIB models 8505 and 8777 resemble the BLOCKQP and NCVXQP families, respectively. Treat them as related examples. We verified each conversion against its published solution before retaining the results.
+
+\begin{center}\small
+\begin{tabular}{lrrr}
+\toprule
+Group & Standard, old to new & Absolute, old to new & Direct product hits\\
+\midrule
+QPLIB (6) & $5\to6$ & $1\to1$ & 0\\
+Weak coupling (20) & $20\to20$ & $0\to20$ & 20\\
+Strong coupling (20) & $12\to12$ & $1\to3$ & 2\\
+General indefinite (20) & $19\to19$ & $0\to0$ & 0\\
+\bottomrule
+\end{tabular}
+\end{center}
+Seeds 1000 through 1019 each generate two 12-pair problems with planted zeros, random linking matrices of scale 0.01 or 1 and known feasible points. The third example per seed has 30 variables, mixed constraints and an indefinite Hessian. These are small stress tests. The sole extra standard pass was QPLIB 8777, with projected residual 9.89. On QPLIB 8505 both versions found approximately $-4974.50005$. We see transfer under weak coupling, with little evidence of broad improvement.
+
+\head{7\quad Timing audit and next experiment}
+The earlier L40S sweep recorded 99 KKT outcomes and three infeasibility certificates. Six of the 99 points also pass our absolute audit. On the 102 common outcomes, the shifted geometric mean $\exp(\operatorname{mean}\log(10+t))-10$ was 4.13 seconds using only accepted runs, 5.12 counting all attempts, and 4.21 using published times. The respective C++ win counts are 43 and 34. Replacing the three fast exchange cases by their paper times changes 4.13 to 4.23. This is a sensitivity check. With all 107 and a nominal 3600-second failure penalty, the all-attempt figure is 9.53 versus 4.39 seconds. Our short time limits preclude a matched comparison.
+
+Use an 80 GB H100, double precision, one-hour limits, identical original-coordinate tests and the published tolerance-halving rule. Disclose timing boundaries, report both cumulative and accepted-call costs, and disable tracing for timed trials. Preserve an untouched evaluation set. Novelty of the combined policy remains open.
+
+\begingroup\footnotesize
+\renewcommand{\refname}{Selected context}
+\begin{thebibliography}{9}\setlength{\itemsep}{0pt}
+\bibitem{pdnqp} Z. Chen and H. Lu. \href{https://arxiv.org/abs/2609.19557}{PDNQP}, 2026. Sections 3.2.2 and 4.1, Appendix D.
+\bibitem{gill} P. Gill, W. Murray, M. Saunders and M. Wright. \href{https://www.ccom.ucsd.edu/~peg/papers/icqp.pdf}{Inertia-controlling methods for general quadratic programming}.
+\bibitem{hall} J. Hall. \href{https://cdn.syscop.de/publications/Hall2021a.pdf}{Numerical Methods and Software for Quadratic Programming Problems with Linear Complementarity Constraints}, 2021.
+\bibitem{fw} S. Lacoste-Julien. \href{https://arxiv.org/abs/1607.00345}{Convergence Rate of Frank-Wolfe for Non-Convex Objectives}, 2016.
+\bibitem{qplib} \href{https://qplib.zib.de/instances.html}{QPLIB}. Instances 0018, 0343, 2712, 2761, 8505 and 8777.
+\end{thebibliography}\endgroup
+\end{document}

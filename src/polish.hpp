@@ -68,6 +68,9 @@ struct PolishWindow {
 bool polish_active_face(const Problem&, Start&, const Settings&, Budget&, std::int64_t& iterations,
                         Residuals& checked, const Vector* anchors = nullptr);
 bool try_exchange_face(const Problem&, const Settings&, Budget&, Result&, Start&);
+bool product_face(const Problem&, const Settings&, Budget&, Result&, Start&);
+bool linear_restoration(const Problem&, const Settings&, Budget&, Result&, Start&);
+bool curvature_refit(const Problem&, const Settings&, Budget&, Result&, Start&);
 EqualityAcceptance try_corrections(const Problem&, Start&, const Settings&, Budget&, Result&, OuterSample*,
                                    double dual_ratio, bool fit, bool joint, bool restore, bool shared);
 } // namespace pdnqp

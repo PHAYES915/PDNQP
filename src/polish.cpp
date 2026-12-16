@@ -231,6 +231,9 @@ EqualityAcceptance try_corrections(const Problem& p, Start& trial, const Setting
         if (fitted)
             return r.slack_multipliers_repaired ? EqualityAcceptance::slack_repair
                                                 : EqualityAcceptance::multiplier_fit;
+        if ((s.active_set_fit || s.equality_face_polish_steps) && settings.multiplier_fit_sweeps &&
+            curvature_refit(p,s,budget,r,trial))
+            return EqualityAcceptance::curvature_refit;
     }
     if (joint && budget.available(4)) {
         HostTimer timer{r.host_joint_seconds};
@@ -245,6 +248,9 @@ EqualityAcceptance try_corrections(const Problem& p, Start& trial, const Setting
         if (restore_equalities(p, trial, s, budget, r.feasibility_sweeps, r.residuals, &r))
             return r.restoration_fit_sweeps > before ? EqualityAcceptance::restoration_refit
                                                      : EqualityAcceptance::feasibility_polish;
+        if (!r.linear_attempts && s.feasibility_polish_sweeps >= 4 &&
+            linear_restoration(p,s,budget,r,trial))
+            return EqualityAcceptance::linear_restoration;
     }
     return EqualityAcceptance::none;
 }

@@ -16,7 +16,13 @@ from fused_trial import PANELS as FUSION_PANELS, schedule as fusion_trials
 
 
 def freeze(destination, panel, baseline=None):
-    if panel == "exchange":
+    if panel == "curvature":
+        from curvature import schedule as curvature_trials
+        trials = list(curvature_trials())
+    elif panel == "standard-sweep":
+        from standard_sweep import inputs
+        trials = inputs()
+    elif panel == "exchange":
         from exchange import CASES
         trials = [dict(problem=name, tol=tol, arm=arm) for name, tol in CASES for arm in ("before", "after")]
     elif panel in FUSION_PANELS:
@@ -39,6 +45,20 @@ def freeze(destination, panel, baseline=None):
         "crc/row_shift_worker.py", "crc/fused_trial.py", "crc/package_row_shift_gpu.py", "crc/joint.py",
         "crc/joint_report.py", "crc/joint_report.html", "crc/audit_target.py", "crc/review_panels.py")]
     entries = {p.relative_to(ROOT).as_posix(): p.read_bytes().replace(b"\r\n", b"\n") for p in files}
+    eigen = ROOT / "build/curvature/eigen-3.4.0.tar.gz"
+    if eigen.is_file():
+        entries[eigen.name] = eigen.read_bytes()
+    if panel in ("standard-sweep", "curvature"):
+        entries["benchmarks/crc/standard_sweep.py"] = (ROOT / "benchmarks/crc/standard_sweep.py").read_bytes()
+    if panel == "curvature":
+        if not baseline or eigen.name not in entries:
+            raise ValueError("Provide --baseline pointing to frozen source and stage the Eigen archive")
+        entries["benchmarks/crc/curvature.py"] = (ROOT / "benchmarks/crc/curvature.py").read_bytes()
+        entries["benchmarks/curvature_audit.py"] = (ROOT / "benchmarks/curvature_audit.py").read_bytes()
+        for p in [baseline / "CMakeLists.txt", *(baseline / "src").glob("*.*"),
+                  *(baseline / "include/pdnqp").glob("*.hpp")]:
+            if p.suffix in (".txt", ".cpp", ".cu", ".hpp"):
+                entries["before/" + p.relative_to(baseline).as_posix()] = p.read_bytes()
     if panel == "exchange":
         import subprocess
         import zipfile
@@ -71,7 +91,7 @@ def freeze(destination, panel, baseline=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--panel", choices=("exchange", "paired", "followup", "kernels", *FUSION_PANELS, *JOINT_PANELS, AUDIT_PANEL,
+    parser.add_argument("--panel", choices=("curvature", "standard-sweep", "exchange", "paired", "followup", "kernels", *FUSION_PANELS, *JOINT_PANELS, AUDIT_PANEL,
                                             *REVIEW_PANELS), required=True)
     parser.add_argument("--baseline", type=Path, help="Git checkout containing the exchange reference")
     args = parser.parse_args()

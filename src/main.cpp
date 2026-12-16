@@ -35,6 +35,9 @@ const char* acceptance_name(pdnqp::EqualityAcceptance acceptance) {
     case A::restoration_refit: return "restoration_refit";
     case A::joint_polish: return "joint_polish";
     case A::slack_repair: return "slack_repair";
+    case A::product_face: return "product_face";
+    case A::linear_restoration: return "linear_restoration";
+    case A::curvature_refit: return "curvature_refit";
     default: return "none";
     }
 }

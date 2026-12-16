@@ -563,6 +563,12 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
             }
         }
     }
+    if (!full_kkt_verified && !shared && s.feasibility_polish_sweeps && eq && eq == m &&
+        start.x.empty() && start.lambda.empty() && s.outer_limit > 0 && budget.available(4)) {
+        Start trial;
+        if (product_face(full, s, budget, result, trial))
+            accept_face(trial, EqualityAcceptance::product_face);
+    }
     if (!full_kkt_verified && !shared && !reduction && s.equality_face_polish_steps && eq && eq < m &&
         start.x.empty() && start.lambda.empty() && s.outer_limit > 0 && budget.available(4)) {
         Start trial;
@@ -747,8 +753,16 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
                                            (repair_slack && dual_ratio <= 1)
                                      : s.multiplier_fit_sweeps && budget.passes + 3 <= budget.pass_limit &&
                                            fit_progress.due(update, dual_ratio, s.multiplier_fit_ratio));
+            // Slow contraction can evade the relative stall test indefinitely.
+            // Allow one finite-box repair once twice the restoration budget has
+            // already been spent on the inner problems.
+            const bool persistent = !shared && eq == m && error.infeasible &&
+                update >= s.penalty_stall_window && budget.passes >= 2LL*s.feasibility_polish_sweeps &&
+                !result.feasibility_attempts && !reduction &&
+                std::all_of(full.lower.begin(),full.lower.end(),[](double v){return std::isfinite(v);}) &&
+                std::all_of(full.upper.begin(),full.upper.end(),[](double v){return std::isfinite(v);});
             const bool restore =
-                (stalled || early_restore) && s.feasibility_polish_sweeps && dual_ratio <= 1 &&
+                (stalled || early_restore || persistent) && s.feasibility_polish_sweeps && dual_ratio <= 1 &&
                 (shared || (update >= next_restore && budget.passes + 4 <= budget.pass_limit));
             const bool joint = shared && s.joint_polish_steps &&
                                ((error.primal <= 4 && dual_ratio <= 4) || (stalled && dual_ratio <= 1));

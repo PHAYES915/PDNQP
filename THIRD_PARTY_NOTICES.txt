@@ -1,3 +1,8 @@
+Eigen 3.4.0, https://gitlab.com/libeigen/eigen
+The sparse host correction code uses Eigen headers with EIGEN_MPL2_ONLY.
+Mozilla Public License 2.0, https://www.mozilla.org/MPL/2.0/
+The Eigen source archive carries its own licensing notices.
+
 PDQP.jl, revision 135035a55348736b6748dd6511f974db7e615160
 https://github.com/jinwen-yang/PDQP.jl
 

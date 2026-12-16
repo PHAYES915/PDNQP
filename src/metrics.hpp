@@ -24,6 +24,8 @@ inline constexpr Metric<std::int64_t> updates[] = {
     METRIC(penalty_decreases), METRIC(restoration_refits), METRIC(growth_holds),
     METRIC(restoration_fit_sweeps), METRIC(joint_polish_attempts), METRIC(joint_polish_iterations),
     METRIC(polish_attempts), METRIC(polish_passes),
+    METRIC(product_attempts), METRIC(linear_attempts), METRIC(sparse_solves),
+    METRIC(curvature_attempts), METRIC(curvature_moves), METRIC(curvature_refits),
 };
 inline constexpr Metric<double> timers[] = {
     METRIC(host_audit_seconds), METRIC(host_fit_seconds), METRIC(host_restore_seconds),
