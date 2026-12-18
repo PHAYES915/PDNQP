@@ -11,6 +11,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 
 namespace pdnqp {
 namespace {
@@ -561,6 +562,17 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
                 full_kkt_verified = true;
                 result.status = Status::stationary;
             }
+        }
+    }
+    if constexpr (std::is_same_v<B, Cpu>) {
+        // A large data scale can also mask an inaccurate zero start. Keep
+        // that verified point if the optional absolute refinement fails.
+        if (s.reduced_face && (!full_kkt_verified || !result.residuals.passes(s.abs_tol, 0)) &&
+            !shared && !reduction && !prior && eq && eq < m && start.x.empty() && start.lambda.empty()) {
+            Start trial;
+            HostTimer timer{result.host_joint_seconds};
+            if (try_reduced_face(full, s, budget, result, trial))
+                accept_face(trial, EqualityAcceptance::reduced_face);
         }
     }
     if (!full_kkt_verified && !shared && s.feasibility_polish_sweeps && eq && eq == m &&

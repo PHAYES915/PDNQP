@@ -108,6 +108,7 @@ struct PolishTuning {
     int restoration_refit_sweeps = 0;  // Total corrective multiplier sweeps per restoration attempt.
     double polish_pass_fraction = 0;   // Positive selects the shared terminal schedule and work ceiling.
     int joint_polish_steps = 0;        // Optional active-face MINRES iterations under the shared ceiling.
+    int reduced_face = 0; // Opt-in CPU cold start for pairs of private slack rows.
 };
 
 struct AndersonTuning {
@@ -171,7 +172,8 @@ enum class EqualityAcceptance {
     product_face,
     linear_restoration,
     curvature_refit,
-    quadratic_refinement
+    quadratic_refinement,
+    reduced_face
 };
 enum class Status {
     stationary,

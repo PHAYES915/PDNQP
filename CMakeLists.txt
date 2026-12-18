@@ -9,7 +9,7 @@ option(PDNQP_OPENMP "Parallelize large CPU passes with ordered reductions" OFF)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(pdnqp src/problem.cpp src/scaling.cpp src/inner_solver.cpp src/outer_solver.cpp
-                   src/equality_polish.cpp src/polish.cpp src/face_repair.cpp src/curvature.cpp)
+                   src/equality_polish.cpp src/polish.cpp src/face_repair.cpp src/reduced_face.cpp src/curvature.cpp)
 target_include_directories(pdnqp PUBLIC include PRIVATE src)
 # Header-only sparse factorizations. The CRC bundle carries the verified
 # archive so that compute nodes never need outbound network access.

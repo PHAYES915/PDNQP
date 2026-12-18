@@ -58,6 +58,23 @@ The standard acceptance test scales with the data. Use [the absolute audit](benc
 
 The [stationarity follow-up](benchmark-results/stationarity/README.md) adds an absolute check to linear restoration when the absolute tolerance is positive. If the tentative solution misses that check, the solver recomputes the quadratic gradient, identifies active bounds with primal–dual barrier steps, and solves the reduced quadratic equations with preconditioned GMRES. A finite-box equality problem can also trigger this correction after a nominal pass if the dual tolerance covers the entire box width. An unsuccessful optional refinement leaves the prior point intact. The CLI reports `quadratic_refinement` on acceptance. No new solver settings are needed.
 
+### Optional CPU search on a reduced face
+
+For mixed problems with disjoint pairs of private slacks, try the [reduced active-set search](src/reduced_face.cpp) from a cold start. It is off by default, including under automatic polishing.
+
+```sh
+./build/pdnqp-solve benchmark-data/LEUVEN4.qp --backend cpu --config benchmarks/configs/automatic-solver.cfg --set reduced_face=1 --set kkt_pass_limit=20000
+python3 benchmarks/reduced_face.py ./build/pdnqp-solve
+```
+
+The first equality must force its nonpositive variables to zero. The remaining equalities must use only those variables. A private slack has lower bound zero, occurs with positive coefficients in exactly two inequalities and has a separable nondecreasing quadratic cost. Its smallest feasible value is the maximum of zero and two affine functions. The search works on at most 512 remaining variables with a dense QR basis. A step exceeding a private upper bound abandons the trial.
+
+The search compares directional changes with the length of each row or difference of tied rows. It rebuilds the basis once near the current point if needed. The first stage allows 3,200 iterations and the restart allows 8,000. Each reduced iteration, setup, rebuild and full verification consumes a pass. An optional projection of tight rows with large multiplier products consumes another pass. At least 6,404 passes must remain to start, and the attempt uses at most half the remaining finite pass budget. The solver also checks the elapsed time. A reduced pass has different work from an inner PDNQP pass.
+
+The solver accepts a trial only after checking the original problem against the configured scaled tests and `abs_tol` for feasibility, projected stationarity and minimum complementarity. Inequality multipliers must be nonpositive. A successful trial reports `equality_acceptance=reduced_face`. The existing `polish_attempts`, `polish_passes` and `host_joint_seconds` include this work. An unsuccessful trial leaves the prior point intact. Explicit starts, fixed-variable reductions, a shared polishing schedule, zero absolute tolerance and CUDA skip this option.
+
+The [CPU replay](benchmarks/reduced_face.py) requires Python 3.11 or later, NumPy and SciPy. It verifies model hashes and independently checks six CUTEst files at both accuracies. LEUVEN5 duplicates LEUVEN3, and CLEUVEN5 duplicates CLEUVEN3. These cases test stationarity on four distinct inputs. They do not establish global optimality.
+
 ### Following one outer update
 
 1. [Algorithm 3](src/outer_solver.cpp) starts or resumes a subproblem. Changed penalties require fresh equilibration. The Ruiz sweeps measure the same scaled entries that the final pass writes into the existing CSR storage.
@@ -73,7 +90,7 @@ The [fused trial](benchmarks/fused_trial.md) defers an accepted update to the ne
 
 ### Everyday settings
 
-`--defaults` lists 20 settings. The five policies default to `manual`, so a run without flags keeps the numerical defaults from Appendix A, Table 3. `--expert-defaults` exports all 91 numeric fields. Existing configuration files and named C++ field access still work. Rebuild C++ clients because the layout of `Settings` changed.
+`--defaults` lists 20 settings. The five policies default to `manual`, so a run without flags keeps the numerical defaults from Appendix A, Table 3. `--expert-defaults` exports all 92 numeric fields. Existing configuration files and named C++ field access still work. Rebuild C++ clients because the layout of `Settings` changed.
 
 | Purpose | Settings |
 | --- | --- |
@@ -185,7 +202,7 @@ Automatic penalties use a row-specific shift floor, an original-coordinate feasi
 
 ### Checking reproducibility
 
-Use `--expert-defaults` to save the 91 numeric defaults for portable manual runs. The short `--defaults` listing is for discovery. Use `--effective-settings` to capture a specific run after all options are applied. This reads the model without solving or initializing CUDA. The first comment records a SHA-256 digest of the model file bytes and both tolerances. Loading a pinned file checks the model and final tolerances, even after later overrides. Regenerate the export when the model, file encoding or requested tolerances change. Older files without that header remain portable and cannot detect a stale model.
+Use `--expert-defaults` to save the 92 numeric defaults for portable manual runs. The short `--defaults` listing is for discovery. Use `--effective-settings` to capture a specific run after all options are applied. This reads the model without solving or initializing CUDA. The first comment records a SHA-256 digest of the model file bytes and both tolerances. Loading a pinned file checks the model and final tolerances, even after later overrides. Regenerate the export when the model, file encoding or requested tolerances change. Older files without that header remain portable and cannot detect a stale model.
 
 ```sh
 ./build/pdnqp-solve --expert-defaults > baseline.cfg

@@ -67,6 +67,7 @@ struct PolishWindow {
 
 bool polish_active_face(const Problem&, Start&, const Settings&, Budget&, std::int64_t& iterations,
                         Residuals& checked, const Vector* anchors = nullptr);
+bool try_reduced_face(const Problem&, const Settings&, Budget&, Result&, Start&);
 bool try_exchange_face(const Problem&, const Settings&, Budget&, Result&, Start&);
 bool product_face(const Problem&, const Settings&, Budget&, Result&, Start&);
 bool linear_restoration(const Problem&, const Settings&, Budget&, Result&, Start&);

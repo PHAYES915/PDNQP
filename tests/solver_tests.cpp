@@ -82,6 +82,80 @@ void test_equality_polish() {
     check(audit() == EqualityAcceptance::none && budget.passes == passes + 1, "expired audit skips work");
 }
 
+void test_reduced_face() {
+    Settings s;
+    s.abs_tol = s.rel_tol = 1e-6;
+    s.reduced_face = 1;
+    s.kkt_pass_limit = 20000;
+    s.outer_limit = 1;
+    // Eliminating t gives x^2/2 - b*x + 0.75*abs(x-k) on [-5,1].
+    // The first equality fixes two variables with unequal coefficients.
+    auto lifted = [](double scale, double row, double k, double b) {
+        return make(4, {{2, 2, 1}}, {0, 1, -b, .75 / scale}, 4,
+                    {{0, 0, 2}, {0, 1, 1}, {1, 2, -scale}, {1, 3, 1}, {2, 2, scale}, {2, 3, 1}, {3, 2, -row}},
+                    {0, -scale * k, scale * k, -row}, 1, {-infinity, -infinity, -5, 0}, {0, 0, 5, infinity});
+    };
+    for (double scale : {1e-10, 1e-5, 1., 1e5, 1e10})
+        for (double row : {1e-12, 1., 1e8})
+            for (double k : {-.5, 0., .5})
+                for (double b : {-2., -.6, .2, 1., 2.}) {
+                    auto p = lifted(scale, row, k, b);
+                    auto r = solve(p, s);
+                    stationary(r, s.abs_tol);
+                    double x = std::min(1., k + std::copysign(std::max(0., std::abs(b - k) - .75), b - k));
+                    double objective = .5 * x * x - b * x + .75 * std::abs(x - k);
+                    check(r.equality_acceptance == EqualityAcceptance::reduced_face &&
+                              std::abs(r.x[2] - x) < 1e-6 && std::abs(r.objective - objective) < 1e-6 &&
+                              evaluate(p, r.x, r.lambda).passes(s.abs_tol, 0),
+                          "scaled private slack or forced equality multiplier");
+                    auto ax = p.A.multiply(r.x);
+                    for (int i = 1; i < p.A.rows; ++i)
+                        check(r.lambda[i] <= 0 && std::min(-r.lambda[i], ax[i] - p.b[i]) <= s.abs_tol,
+                              "reduced face complementarity");
+                    check(r.polish_attempts == 1 && r.polish_passes > 0 &&
+                              r.polish_passes <= s.kkt_pass_limit / 2 && r.polish_passes <= r.kkt_passes,
+                          "reduced face work accounting");
+                }
+
+    auto p = lifted(1, 1, 0, 2);
+    const auto accepted = EqualityAcceptance::reduced_face;
+    Settings off = s;
+    off.reduced_face = 0;
+    check(!Settings{}.reduced_face && solve(p, off).equality_acceptance != accepted,
+          "reduced face is opt-in");
+    check(solve(p, s, Backend::cpu, Start{Vector(4), {}}).polish_attempts == 0 &&
+              solve(p, s, Backend::cpu, Start{{}, Vector(4)}).polish_attempts == 0,
+          "explicit starts bypass reduced face");
+    Settings limited = s;
+    limited.kkt_pass_limit = 32;
+    auto short_run = solve(p, limited);
+    check(short_run.polish_attempts == 0 && short_run.kkt_passes <= 32, "short budget bypasses reduced face");
+    limited = s;
+    limited.time_limit = 0;
+    check(solve(p, limited).status == Status::time_limit, "expired reduced face deadline");
+    limited = s;
+    limited.polish_pass_fraction = .5;
+    check(solve(p, limited).equality_acceptance != accepted, "respect shared polish schedule");
+
+    // The unconstrained reduction would set t=1, above the private cap.
+    p.upper[3] = .25;
+    Budget budget{Clock::now(), infinity, s.kkt_pass_limit};
+    Result stats;
+    Start sentinel{{42}, {-42}};
+    check(!try_reduced_face(p, s, budget, stats, sentinel) && stats.polish_attempts == 1 &&
+              stats.polish_passes == budget.passes && budget.pass_limit == s.kkt_pass_limit &&
+              sentinel.x == Vector{42} && sentinel.lambda == Vector{-42},
+          "unverified private upper bound must leave the trial intact");
+    auto fallback = solve(p, s);
+    auto original = solve(p, off);
+    check(fallback.x == original.x && fallback.lambda == original.lambda &&
+              fallback.status == original.status &&
+              fallback.kkt_passes == original.kkt_passes + fallback.polish_passes,
+          "failed private trial resumes from the original start");
+    p.b[0] = 1;
+    check(solve(p, s).polish_attempts == 0, "nonzero first equality bypasses the reduction");
+}
+
 void test_exchange_face(Backend backend) {
     // Nonadjacent equal columns. The concave exchange leaves both rows invariant.
     auto p = make(3, {{0, 2, 1}, {2, 0, 1}, {1, 1, 1}}, {0, 0, 0}, 2,
@@ -1312,6 +1386,7 @@ int main(int argc, char** argv) {
         test_certified_proximal_shift();
         auto backend = argc == 2 && std::string(argv[1]) == "cuda" ? Backend::cuda : Backend::cpu;
         test_curvature_objective_scaling(backend);
+        if (backend == Backend::cpu) test_reduced_face();
         test_exchange_face(backend);
         test_face_repairs(backend);
         test_stationary_start(backend);

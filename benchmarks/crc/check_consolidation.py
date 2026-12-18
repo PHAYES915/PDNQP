@@ -80,8 +80,10 @@ def compare(args, trial, model_data, row):
     expanded = effective_settings(manual, model_hash, tol)
     if not args.historical:
         expected = effective_settings(baseline, model_hash, tol, require_header=False)
-        # Pre-fusion binaries always ran separate kernels. The only allowed
-        # schema difference is the new execution switch at its tested default.
+        # Older binaries lack these switches. Require the original behavior
+        # for every missing field, including the disabled CPU face search.
+        if "reduced_face" in expanded:
+            expected.setdefault("reduced_face", "0")
         if "fused_trial" in expanded:
             expected.setdefault("fused_trial", "1")
         if expanded != expected:
@@ -170,6 +172,8 @@ def main():
             parser.error("--historical requires the 6913027 CLI")
         expected.update(NEW_DEFAULTS)
     candidate_defaults = defaults(args.candidate)
+    if "reduced_face" in candidate_defaults:
+        expected.setdefault("reduced_face", 0)
     if "fused_trial" in candidate_defaults:
         expected.setdefault("fused_trial", 1)
     if expected != candidate_defaults:
