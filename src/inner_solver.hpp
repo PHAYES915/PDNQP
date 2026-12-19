@@ -15,6 +15,7 @@ struct InnerData {
     Csr H, B, Bt;
     const double *base_H, *base_B, *base_Bt;
     double *column, *row, *lower, *upper, *cost, *rhs, *primal_mass, *dual_mass;
+    int* scaling_unsafe = nullptr;
 };
 struct TrialControl {
     double weight, step_factor, average_weight;
@@ -50,6 +51,8 @@ template <class Backend> class InnerSolver {
     void set_point(Point from, Point to);
     template <bool write, bool safe = true> void scale_rows(const double* sigma);
     template <bool safe> void write_and_mass(const double* sigma, bool weighted_mass, bool fuse_mass);
+    template <bool write> void scale_rows_device(const double* sigma);
+    void write_and_mass_device(const double* sigma, bool weighted_mass, bool fuse_mass);
     template <class F> void for_scaling_rows(F operation, bool parallel = true, int count = -1);
     Backend& device;
     Settings settings;

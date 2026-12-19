@@ -58,6 +58,56 @@ void check_equilibration_graph(pdnqp::Arena<pdnqp::Cuda>& memory, bool warp, boo
     }
 }
 
+void check_extreme_equilibration_graph(pdnqp::Arena<pdnqp::Cuda>& memory) {
+    auto ext = pdnqp::Problem{
+        pdnqp::SparseMatrix::from_entries(2, 2, {{0, 1, 1e200}, {1, 0, 1e200}}),
+        pdnqp::SparseMatrix::from_entries(2, 2, {{0, 0, 1e-300}, {1, 1, 1e300}}),
+        {0, 0}, {0, 0}, {-1, -1}, {1, 1}, 1};
+    pdnqp::InnerSolver<pdnqp::Cuda> inner(memory, ext, 1.0, pdnqp::Settings{});
+    auto& device = memory.device;
+    auto sigma = memory.put(pdnqp::Vector(2, 1.0));
+    const auto& a = inner.data;
+    auto verify = [&] {
+        pdnqp::Vector pm(a.size), dm(a.m);
+        device.download(pm.data(), a.primal_mass, pm.size() * sizeof(double));
+        device.download(dm.data(), a.dual_mass, dm.size() * sizeof(double));
+        int h_nnz = 0;
+        std::vector<int> h_off(a.size + 1);
+        device.download(h_off.data(), a.H.offsets, h_off.size() * sizeof(int));
+        h_nnz = h_off.back();
+        std::vector<int> h_idx(h_nnz);
+        pdnqp::Vector h_val(h_nnz);
+        device.download(h_idx.data(), a.H.indices, h_idx.size() * sizeof(int));
+        device.download(h_val.data(), a.H.values, h_val.size() * sizeof(double));
+        double h01 = 0, h10 = 0;
+        for (int i = 0; i < a.size; ++i) {
+            if (!std::isfinite(pm[i]) || !(pm[i] > 0))
+                throw std::runtime_error("CUDA extreme equilibrate produced invalid primal mass");
+            for (int k = h_off[i]; k < h_off[i + 1]; ++k) {
+                if (!std::isfinite(h_val[k]))
+                    throw std::runtime_error("CUDA extreme equilibrate produced nonfinite H entry");
+                if (i == 0 && h_idx[k] == 1) h01 = h_val[k];
+                if (i == 1 && h_idx[k] == 0) h10 = h_val[k];
+            }
+        }
+        if (h01 != h10 || !std::isfinite(h01) || h01 == 0)
+            throw std::runtime_error("CUDA extreme equilibrate broke H symmetry");
+        for (int i = 0; i < a.m; ++i)
+            if (!std::isfinite(dm[i]) || !(dm[i] > 0))
+                throw std::runtime_error("CUDA extreme equilibrate produced invalid dual mass");
+    };
+    inner.equilibrate(sigma);
+    verify();
+    auto replay = device.capture([&] { inner.equilibrate(sigma); });
+    replay();
+    verify();
+    // Flip sigma to safe values and verify graph replay resets scaling_unsafe cleanly.
+    const pdnqp::Vector safe_sig{2.0, 0.5};
+    device.upload(sigma, safe_sig.data(), safe_sig.size() * sizeof(double));
+    replay();
+    verify();
+}
+
 // Exercise both reduction stages, including more partials than threads
 // and a grid-stride loop. A replay must consume fresh data exactly once.
 void check_fused_reduction(pdnqp::Arena<pdnqp::Cuda>& memory) {
@@ -167,6 +217,7 @@ int main() {
         check_equilibration_graph(memory, false, false);
         check_equilibration_graph(memory, true, false);
         check_equilibration_graph(memory, true, true);
+        check_extreme_equilibration_graph(memory);
         check_fused_reduction(memory);
         check_failed_batch(memory);
     } catch (const std::exception& error) {

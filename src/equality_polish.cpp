@@ -322,14 +322,22 @@ static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambd
         if (norm_squared[j] > 0 && std::isfinite(norm_squared[j])) columns.push_back(j);
     }
     if (columns.empty()) return false;
+    const int* __restrict__ at_off = at.offsets.data();
+    const int* __restrict__ at_idx = at.indices.data();
+    const double* __restrict__ at_val = at.values.data();
+    const double* __restrict__ rf = row_factor.data();
+    double* __restrict__ tr = trial.data();
+    const int eq = p.equalities;
+    const double relax = active_fit ? 1.5 : 1.0;
+    const bool check_active = active_fit && s.active_set_fit && eq < p.A.rows;
     for (int sweep = 0; sweep < limit; ++sweep) {
         if (!budget.take_pass(1)) break;
         ++sweeps;
         for (std::size_t index = 0; index < columns.size(); ++index) {
-            int j = columns[sweep % 2 == 0 ? index : columns.size() - 1 - index];
+            const int j = columns[sweep % 2 == 0 ? index : columns.size() - 1 - index];
+            const int begin = at_off[j], end = at_off[j + 1];
             double gradient = qx[j] + p.c[j];
-            for (int k = at.offsets[j]; k < at.offsets[j + 1]; ++k)
-                gradient += at.values[k] * trial[at.indices[k]];
+            for (int k = begin; k < end; ++k) gradient += at_val[k] * tr[at_idx[k]];
             // If a bound is farther than target, it cannot absorb a gradient
             // pointing towards it. Project lambda onto that signed half-space.
             double error = 0;
@@ -339,24 +347,32 @@ static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambd
                 error = gradient + margin;
             if (error == 0) continue;
             double denominator = norm_squared[j];
-            if (active_fit && s.active_set_fit && p.equalities < p.A.rows) {
+            if (check_active) {
                 // A multiplier on its sign bound cannot move in the positive
                 // direction. Exclude it from the correction's squared norm.
                 denominator = 0;
-                for (int k = at.offsets[j]; k < at.offsets[j + 1]; ++k) {
-                    int i = at.indices[k];
-                    if (i >= p.equalities && trial[i] == 0 && error * at.values[k] < 0) continue;
-                    double entry = at.values[k] * row_factor[i];
+                for (int k = begin; k < end; ++k) {
+                    const int i = at_idx[k];
+                    const double val = at_val[k];
+                    if (i >= eq && tr[i] == 0 && error * val < 0) continue;
+                    const double entry = val * rf[i];
                     denominator += entry * entry;
                 }
                 if (!(denominator > 0)) continue;
             }
-            const double step = (active_fit ? 1.5 : 1.0) * error / denominator;
-            for (int k = at.offsets[j]; k < at.offsets[j + 1]; ++k) {
-                int i = at.indices[k];
-                trial[i] -= step * (at.values[k] * row_factor[i]) * row_factor[i];
-                if (!std::isfinite(trial[i])) return false;
-                if (i >= p.equalities && trial[i] > 0) trial[i] = 0;
+            const double step = relax * error / denominator;
+            double finite_acc = 0;
+            for (int k = begin; k < end; ++k) {
+                const int i = at_idx[k];
+                const double f = rf[i];
+                double t = tr[i] - step * (at_val[k] * f) * f;
+                finite_acc += t;
+                if (i >= eq && t > 0 && t < infinity) t = 0;
+                tr[i] = t;
+            }
+            if (!std::isfinite(finite_acc)) {
+                for (int k = begin; k < end; ++k)
+                    if (!std::isfinite(tr[at_idx[k]])) return false;
             }
         }
         // Verify at powers of two, at the requested cap and before the last

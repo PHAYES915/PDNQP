@@ -27,17 +27,10 @@ struct ScalingRow {
                               const double* diagonal = nullptr, double* row_abs = nullptr,
                               const double* sigma = nullptr, double* row_weighted = nullptr) const {
         double norm = 0, sum_abs = 0, sum_weighted = 0;
-#ifndef __CUDA_ARCH__
         const int* __restrict__ idx = a.indices;
         const double* __restrict__ base_p = base;
         const double* __restrict__ right_p = right;
         double* __restrict__ val_p = a.values;
-#else
-        const int* idx = a.indices;
-        const double* base_p = base;
-        const double* right_p = right;
-        double* val_p = a.values;
-#endif
         for (auto k = std::int64_t(a.offsets[row]) + lane; k < a.offsets[row + 1]; k += stride) {
             const double entry = diagonal ? *diagonal : base_p[k];
             const int col = idx[k];
@@ -52,8 +45,12 @@ struct ScalingRow {
             } else if constexpr (safe) {
                 norm = !finite(value) ? infinity : maximum(norm, absolute(value));
             } else {
+#ifdef __CUDA_ARCH__
+                norm = fmax(norm, absolute(value));
+#else
                 const double av = absolute(value);
                 if (av > norm) norm = av;
+#endif
             }
         }
         if constexpr (write && fuse_mass) {
@@ -154,6 +151,7 @@ InnerSolver<B>::InnerSolver(Arena<B>& mem, const Problem& p, double shift, const
     a.rhs = mem.make(a.m);
     a.primal_mass = mem.make(a.size);
     a.dual_mass = mem.make(a.m);
+    a.scaling_unsafe = mem.template make<int>(1);
     auto point = [&] {
         return Point{mem.make(a.size), mem.make(a.m), mem.make(a.size), mem.make(a.m), mem.make(a.size)};
     };
@@ -318,12 +316,106 @@ void InnerSolver<B>::write_and_mass(const double* sigma, bool weighted_mass, boo
     }
 }
 
+template <class B>
+void reset_scaling_flag(B& device, int* flag) {
+    device.each(1, [=] PD_HD(int) { *flag = 0; });
+}
+
+template <class B> template <bool write> void InnerSolver<B>::scale_rows_device(const double* sigma) {
+    const auto a = data;
+    for_scaling_rows([=] PD_HD(int i, int lane, int stride) {
+        const ScalingRow row{i, lane, stride};
+        const auto diagonal = i < a.residual ? nullptr : sigma + (i - a.residual);
+        const bool safe_now = *a.scaling_unsafe != 0;
+        double col = 0, norm = 0;
+        if (!safe_now) {
+            col = row.apply<write, false, false>(a.H, a.base_H, a.column[i], a.column, diagonal);
+            const double bt_norm = row.apply<write, false, false>(a.Bt, a.base_Bt, a.column[i], a.row);
+#ifdef __CUDA_ARCH__
+            col = fmax(col, bt_norm);
+#else
+            col = maximum(col, bt_norm);
+#endif
+            norm = i < a.m ? row.apply<write, false, false>(a.B, a.base_B, a.row[i], a.column) : 0;
+            if constexpr (write) return;
+#ifdef __CUDA_ARCH__
+            if (stride == 32) {
+                for (int step = 16; step; step /= 2) {
+                    col = fmax(col, __shfl_down_sync(0xffffffffu, col, step));
+                    norm = fmax(norm, __shfl_down_sync(0xffffffffu, norm, step));
+                }
+            }
+#endif
+        } else {
+            col = row.apply<write, false, true>(a.H, a.base_H, a.column[i], a.column, diagonal);
+            col = maximum(col, row.apply<write, false, true>(a.Bt, a.base_Bt, a.column[i], a.row));
+            norm = i < a.m ? row.apply<write, false, true>(a.B, a.base_B, a.row[i], a.column) : 0;
+            if constexpr (write) return;
+#ifdef __CUDA_ARCH__
+            if (stride == 32) {
+                for (int step = 16; step; step /= 2) {
+                    col = maximum(col, __shfl_down_sync(0xffffffffu, col, step));
+                    norm = maximum(norm, __shfl_down_sync(0xffffffffu, norm, step));
+                }
+            }
+#endif
+        }
+        if (lane == 0) {
+            a.primal_mass[i] = col;
+            if (i < a.m) a.dual_mass[i] = norm;
+        }
+    });
+}
+
+template <class B>
+void InnerSolver<B>::write_and_mass_device(const double* sigma, bool weighted_mass, bool fuse_mass) {
+    if (!fuse_mass) {
+        scale_rows_device<true>(sigma);
+        return;
+    }
+    const auto a = data;
+    for_scaling_rows(
+        [=] PD_HD(int i, int lane, int stride) {
+            const ScalingRow row{i, lane, stride};
+            const auto diagonal = i < a.residual ? nullptr : sigma + (i - a.residual);
+            const bool safe_now = *a.scaling_unsafe != 0;
+            double h_norm = 0, b_norm = 0, weighted = 0;
+            if (!safe_now) {
+                row.apply<true, true, false>(a.H, a.base_H, a.column[i], a.column, diagonal, &h_norm);
+                row.apply<true, true, false>(a.Bt, a.base_Bt, a.column[i], a.row, nullptr, &b_norm,
+                                             weighted_mass && i < a.residual ? sigma : nullptr, &weighted);
+                if (i < a.m) row.apply<true, false, false>(a.B, a.base_B, a.row[i], a.column);
+            } else {
+                row.apply<true, true, true>(a.H, a.base_H, a.column[i], a.column, diagonal, &h_norm);
+                row.apply<true, true, true>(a.Bt, a.base_Bt, a.column[i], a.row, nullptr, &b_norm,
+                                            weighted_mass && i < a.residual ? sigma : nullptr, &weighted);
+                if (i < a.m) row.apply<true, false, true>(a.B, a.base_B, a.row[i], a.column);
+            }
+            const auto sums = row_sum(stride, Sums<3>{{h_norm, b_norm, weighted}});
+            if (lane == 0) {
+                const double mass = sums.v[0] + maximum(sums.v[1], sqrt(sums.v[2]));
+                a.primal_mass[i] = finite(mass) && mass > 0 ? mass : 1;
+            }
+        },
+        settings.warp_mass);
+}
+
 template <class B> void InnerSolver<B>::equilibrate(const double* sigma) {
     const auto a = data;
+    if constexpr (!std::is_same_v<B, Cpu>) reset_scaling_flag(device, a.scaling_unsafe);
     // Section 3.3.2, (22): physical w = D*w_scaled, so D_r = 1/sqrt(sigma).
     device.each(a.size, [=] PD_HD(int i) {
-        a.column[i] = i < a.residual ? 1 : 1 / sqrt(sigma[i - a.residual]);
+        const double c = i < a.residual ? 1 : 1 / sqrt(sigma[i - a.residual]);
+        a.column[i] = c;
         if (i < a.m) a.row[i] = 1;
+#ifdef __CUDA_ARCH__
+        bool bad = !(c >= 1e-150 && c <= 1e150);
+        if (i >= a.residual) {
+            const double s = sigma[i - a.residual];
+            bad = bad || !(s > 0 && finite(s));
+        }
+        if (bad) atomicExch(a.scaling_unsafe, 1);
+#endif
     });
     bool sigma_safe = true;
     if constexpr (std::is_same_v<B, Cpu>) {
@@ -352,23 +444,39 @@ template <class B> void InnerSolver<B>::equilibrate(const double* sigma) {
     };
     for (int sweep = 0; sweep < settings.ruiz_sweeps; ++sweep) {
         // The mass buffers temporarily hold pre-sweep norms on both sides.
-        if (need_safe())
-            scale_rows<false, true>(sigma);
-        else
-            scale_rows<false, false>(sigma);
+        if constexpr (std::is_same_v<B, Cpu>) {
+            if (need_safe())
+                scale_rows<false, true>(sigma);
+            else
+                scale_rows<false, false>(sigma);
+        } else {
+            scale_rows_device<false>(sigma);
+        }
         device.each(a.size, [=] PD_HD(int i) {
             if (a.primal_mass[i] > 0) a.column[i] /= sqrt(a.primal_mass[i]);
             if (i < a.m && a.dual_mass[i] > 0) a.row[i] /= sqrt(a.dual_mass[i]);
+#ifdef __CUDA_ARCH__
+            const double c = a.column[i];
+            bool bad = !(c >= 1e-150 && c <= 1e150);
+            if (i < a.m) {
+                const double r = a.row[i];
+                bad = bad || !(r >= 1e-150 && r <= 1e150);
+            }
+            if (bad) atomicExch(a.scaling_unsafe, 1);
+#endif
         });
     }
     // Section 3.3.5, (28a,b). H is symmetric so its CSR row is also its column.
     const bool weighted_mass = !settings.scaled_primal_mass;
     const bool fuse_mass = settings.warp_mass || !long_row_count;
-    const bool safe_write = need_safe();
-    if (safe_write)
-        write_and_mass<true>(sigma, weighted_mass, fuse_mass);
-    else
-        write_and_mass<false>(sigma, weighted_mass, fuse_mass);
+    if constexpr (std::is_same_v<B, Cpu>) {
+        if (need_safe())
+            write_and_mass<true>(sigma, weighted_mass, fuse_mass);
+        else
+            write_and_mass<false>(sigma, weighted_mass, fuse_mass);
+    } else {
+        write_and_mass_device(sigma, weighted_mass, fuse_mass);
+    }
     if (!fuse_mass) {
         for_scaling_rows(
             [=] PD_HD(int i, int lane, int stride) {
