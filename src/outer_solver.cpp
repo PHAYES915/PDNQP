@@ -8,6 +8,8 @@
 #include "polish.hpp"
 #include "metrics.hpp"
 #include "residuals.hpp"
+#include <algorithm>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -34,6 +36,7 @@ struct FixedVariableReduction {
     Vector fixed_values;
     std::vector<int> free_columns;
     Vector fixed_image, fixed_gradient;
+    double fixed_gradient_norm = 0;
 
     Vector restrict_to_free(const Vector& values) const {
         Vector out;
@@ -98,10 +101,13 @@ std::optional<FixedVariableReduction> eliminate_fixed(const Problem& p, const St
     q.upper = reduction.restrict_to_free(p.upper);
     q.c.resize(size);
     for (int i = 0; i < n; ++i) {
-        if (index[i] < 0)
+        if (index[i] < 0) {
             q.constant += fixed[i] * (0.5 * fixed_gradient[i] + p.c[i]);
-        else
+            reduction.fixed_gradient_norm =
+                std::max(reduction.fixed_gradient_norm, std::abs(fixed_gradient[i]));
+        } else {
             q.c[index[i]] = p.c[i] + fixed_gradient[i];
+        }
     }
     for (int i = 0; i < p.A.rows; ++i) q.b[i] -= fixed_image[i];
     if (keep_original_products) {
@@ -188,9 +194,9 @@ PenaltyChanges update_penalties(B& device, PenaltyRows& rows, const Settings& s,
         error.finite && dual_ratio > s.penalty_balance_limit * std::max(1.0, error.primal);
     const bool unbalanced =
         s.balance_penalty_growth && error.finite && rows.trend.improving(error.primal) && dual_dominates;
-    if (trace) trace->balance_hold = unbalanced;
     bool raise_penalties = update > 1 && m > 0 && worst > 0 &&
                            (!primal_feasible || (s.original_feasibility_guard && error.infeasible));
+    if (trace) trace->balance_hold = raise_penalties && unbalanced;
     result.balanced_skips += raise_penalties && unbalanced;
     result.growth_holds += held;
     const bool hold = unbalanced || held;
@@ -320,7 +326,7 @@ PenaltyChanges update_penalties(B& device, PenaltyRows& rows, const Settings& s,
 template <class B>
 Result solve_on(B& device, const Problem& full, const Settings& s, const Start& start,
                 Clock::time_point begun, const FixedVariableReduction* reduction = nullptr,
-                const Result* prior = nullptr) {
+                const Result* prior = nullptr, bool* verified_on_full = nullptr) {
     const auto& original = reduction ? reduction->problem : full;
     int n = original.Q.rows, m = original.A.rows, eq = original.equalities;
     Vector initial_x = starting_vector(start.x, n), initial_lambda = starting_vector(start.lambda, m);
@@ -409,6 +415,7 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
     double penalty = s.sigma_init * row_multiplier * std::max(1.0, std::abs(initial.v[0])) /
                      std::max(1.0, 0.5 * initial.v[1]);
     auto bound_penalty = [&](double value) {
+        if (!std::isfinite(value)) return std::min(s.penalty_cap, 1e4);
         return std::min(s.penalty_cap, std::clamp(value, 1e-4, 1e4));
     };
     double initial_penalty = bound_penalty(penalty);
@@ -416,7 +423,7 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         initial_penalty = std::max(initial_penalty, bound_penalty(s.penalty_shift_ratio * shift));
     bool adaptive_start = false;
     if (adapt && s.penalty_start_concentration > 0 && !s.scale_initial_penalty_by_rows && m > 1 &&
-        initial.v[1] > 2 && std::isfinite(initial.v[1])) {
+        initial.v[1] > 2 && std::isfinite(initial.v[0]) && std::isfinite(initial.v[1])) {
         // A single large starting violation can suppress the shared penalty on
         // every other row in QPALM (5.2). Use mean squared violation in that regime.
         device.reduce(m, change, [=] PD_HD(int i) { return Maxima<1>{{absolute(old_residual[i])}}; });
@@ -477,14 +484,14 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         if (reduction) lifted = reduction->lift(result.x, reduction->fixed_values);
         const auto& primal = reduction ? lifted : result.x;
         const auto image = full.A.multiply(primal);
-        double comp = 0;
-        for (int i = eq; i < m; ++i)
-            comp = multipliers[i] > 0
-                       ? infinity
-                       : std::max(comp, std::min(-multipliers[i], relative_slack(image[i], full.b[i])));
+        for (int i = eq; i < m; ++i) {
+            if (!std::isfinite(multipliers[i]) || multipliers[i] > 0 || !std::isfinite(image[i]) ||
+                std::min(-multipliers[i], relative_slack(image[i], full.b[i])) > complementarity_target)
+                return false;
+        }
         const auto r = residuals_from_products(full, primal, multipliers, image, full.Q.multiply(primal),
                                                budget.audit_transpose(full).multiply(multipliers));
-        if (!r.passes(s) || comp > complementarity_target) return false;
+        if (!r.passes(s)) return false;
         result.residuals = r;
         return true;
     };
@@ -501,8 +508,8 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
     // Our finite-precision floors for (18) allow three extra decimal digits
     // by default, down to roundoff.
     constexpr double roundoff = 32 * std::numeric_limits<double>::epsilon();
-    const double min_inner_abs = std::max(roundoff, s.inner_floor_ratio * s.abs_tol);
-    const double min_inner_rel = std::max(roundoff, s.inner_floor_ratio * s.rel_tol);
+    const double min_inner_abs = std::min(s.inner_abs, std::max(roundoff, s.inner_floor_ratio * s.abs_tol));
+    const double min_inner_rel = std::min(s.inner_rel, std::max(roundoff, s.inner_floor_ratio * s.rel_tol));
     int updates_until_tightening = s.inner_tolerance_update_interval;
     double feasibility_floor = 0;
     center_abs = std::max(center_abs, center_abs_floor);
@@ -540,7 +547,9 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
     // the remaining product is zero too. Verify a candidate on the full model
     // because the supplied start has not undergone the inner box projection.
     if (!budget.expired() && budget.pass_limit >= 1 && s.outer_limit > 0) {
-        if (std::any_of(initial_lambda.begin(), initial_lambda.end(), [](double v) { return v != 0; })) {
+        const bool have_lambda =
+            std::any_of(initial_lambda.begin(), initial_lambda.end(), [](double v) { return v != 0; });
+        if (have_lambda) {
             device.multiply(At, lambda, atl);
             ++budget.passes;
         } else {
@@ -551,11 +560,18 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         Residuals reconstructed;
         const auto norms = measure(initial_point, reconstructed);
         const Residuals initial_kkt{norms.v[0], norms.v[2], norms.v[1], norms.v[3]};
-        const bool candidate =
-            s.original_coordinate_stop
-                ? (reconstructed.passes(s) ||
-                   (reduction && reconstructed.primal <= s.target(reconstructed.primal_scale)))
-                : initial_kkt.passes(s);
+        // At a reduced zero start, the omitted Qx entries are exactly the
+        // fixed gradient. Avoid spending an audit on a known dual failure.
+        const bool initial_zero =
+            reduction && !have_lambda &&
+            std::all_of(initial_x.begin(), initial_x.end(), [](double v) { return v == 0; });
+        const bool reduction_candidate =
+            reduction && reconstructed.primal <= s.target(reconstructed.primal_scale) &&
+            (!initial_zero ||
+             reconstructed.stationarity <=
+                 s.target(std::max(reconstructed.dual_scale, reduction->fixed_gradient_norm)));
+        const bool candidate = s.original_coordinate_stop ? (reconstructed.passes(s) || reduction_candidate)
+                                                          : initial_kkt.passes(s);
         if (candidate && norms.v[7] <= complementarity_target && budget.take_pass()) {
             read_iterate();
             if (verify(result.lambda) && !budget.expired()) {
@@ -575,7 +591,7 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
                 accept_face(trial, EqualityAcceptance::reduced_face);
         }
     }
-    if (!full_kkt_verified && !shared && s.feasibility_polish_sweeps && eq && eq == m &&
+    if (!full_kkt_verified && !shared && !prior && s.feasibility_polish_sweeps && eq && eq == m &&
         start.x.empty() && start.lambda.empty() && s.outer_limit > 0 && budget.available(4)) {
         Start trial;
         if (product_face(full, s, budget, result, trial))
@@ -588,8 +604,8 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         if (try_exchange_face(full, s, budget, result, trial))
             accept_face(trial, EqualityAcceptance::face_start);
     }
-    if (!full_kkt_verified && polish_face && start.x.empty() && start.lambda.empty() && s.outer_limit > 0 &&
-        budget.available()) {
+    if (!full_kkt_verified && !prior && polish_face && start.x.empty() && start.lambda.empty() &&
+        s.outer_limit > 0 && budget.available()) {
         Start trial;
         HostTimer timer{result.host_fit_seconds};
         if (try_equality_face_start(full, s, budget, result.dual_polish_iterations, trial, result.residuals))
@@ -598,6 +614,10 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
     std::int64_t restart_base = 0, next_restore = 0;
     PenaltyStall feasibility_stall;
     PolishSchedule schedule{prior};
+    const bool finite_box =
+        !shared && eq == m && s.feasibility_polish_sweeps && !reduction &&
+        std::all_of(full.lower.begin(), full.lower.end(), [](double v) { return std::isfinite(v); }) &&
+        std::all_of(full.upper.begin(), full.upper.end(), [](double v) { return std::isfinite(v); });
     for (int call = 0; !full_kkt_verified && call < s.outer_limit; ++call) {
         if (budget.expired()) {
             result.status = Status::time_limit;
@@ -643,8 +663,11 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         }
         new_problem = true;
         ++result.completed_outer_updates;
-        copy(device, n, x, previous_x);
-        copy(device, n + m, state, old_state);
+        std::swap(x, previous_x);
+        if (s.anderson_memory)
+            copy(device, n + m, state, old_state);
+        else
+            copy(device, m, lambda, old_state + n);
         inner.extract(x);
         device.multiply(A, x, ax);
         device.multiply(Q, x, qx);
@@ -683,23 +706,28 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
                                    update % std::max(1, s.penalty_stall_window / 2) == 0;
         bool early_restore = false;
         if (sample_trace || sample_growth) {
-            const auto coordinates = original_coordinates;
-            device.reduce(m, sample_max, [=] PD_HD(int i) {
-                double value = lambda[i] * row_scale[i] / scale;
-                double step = (lambda[i] - old_state[n + i]) * row_scale[i] / scale;
-                double comp = 0;
-                if (i >= eq) {
-                    double image = coordinates.row_image(ax[i], i), rhs = coordinates.b[i];
-                    double slack = (image - rhs) / maximum(1, maximum(absolute(image), absolute(rhs)));
-                    comp = maximum(0, minimum(-value, slack));
-                }
-                return Maxima<5>{{absolute(value), absolute(step), sigma[i], 1 / sigma[i], comp}};
-            });
-            if (sample_trace) device.reduce(m, sums, [=] PD_HD(int i) { return Sums<2>{{sigma[i] / m, 0}}; });
-            auto peaks = read_scalar(device, sample_max);
+            Maxima<5> peaks{};
+            double mean = 0;
+            if (m > 0) {
+                const auto coordinates = original_coordinates;
+                device.reduce(m, sample_max, [=] PD_HD(int i) {
+                    double value = lambda[i] * row_scale[i] / scale;
+                    double step = (lambda[i] - old_state[n + i]) * row_scale[i] / scale;
+                    double comp = 0;
+                    if (i >= eq) {
+                        double image = coordinates.row_image(ax[i], i), rhs = coordinates.b[i];
+                        double slack = relative_slack(image, rhs);
+                        comp = maximum(0, minimum(-value, slack));
+                    }
+                    return Maxima<5>{{absolute(value), absolute(step), sigma[i], 1 / sigma[i], comp}};
+                });
+                if (sample_trace)
+                    device.reduce(m, sums, [=] PD_HD(int i) { return Sums<2>{{sigma[i] / m, 0}}; });
+                peaks = read_scalar(device, sample_max);
+                if (sample_trace) mean = read_scalar(device, sums).v[0];
+            }
             if (sample_growth) early_restore = growth_monitor.sample(error.primal, peaks.v[0], peaks.v[2]);
             if (sample_trace) {
-                double mean = read_scalar(device, sums).v[0];
                 result.outer_trace.push_back({update, budget.passes, result.penalty_updates,
                                               result.boosted_rows, result.multiplier_fit_attempts,
                                               result.multiplier_fit_sweeps, budget.elapsed(), error.primal,
@@ -726,10 +754,18 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
             original_maxima && (reconstructed.passes(s) || (scaled_passes && (reduction || !error.finite)));
         if (norms.v[7] <= complementarity_target) {
             if (s.original_coordinate_stop && original_candidate) {
+                if (!budget.take_pass()) {
+                    result.status = budget.expired() ? Status::time_limit : Status::pass_limit;
+                    break;
+                }
                 // Recompute on the full model before returning. This accounts
                 // for rounding and for the dual scale at eliminated variables.
                 read_iterate();
                 full_kkt_verified = verify(result.lambda);
+                if (budget.expired()) {
+                    result.status = Status::time_limit;
+                    break;
+                }
             }
             if (s.original_coordinate_stop ? full_kkt_verified : scaled_passes) {
                 result.status = Status::stationary;
@@ -768,11 +804,9 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
             // Slow contraction can evade the relative stall test indefinitely.
             // Allow one finite-box repair once twice the restoration budget has
             // already been spent on the inner problems.
-            const bool persistent = !shared && eq == m && error.infeasible &&
-                update >= s.penalty_stall_window && budget.passes >= 2LL*s.feasibility_polish_sweeps &&
-                !result.feasibility_attempts && !reduction &&
-                std::all_of(full.lower.begin(),full.lower.end(),[](double v){return std::isfinite(v);}) &&
-                std::all_of(full.upper.begin(),full.upper.end(),[](double v){return std::isfinite(v);});
+            const bool persistent = finite_box && error.infeasible && update >= s.penalty_stall_window &&
+                                    budget.passes >= 2LL * s.feasibility_polish_sweeps &&
+                                    !result.feasibility_attempts;
             const bool restore =
                 (stalled || early_restore || persistent) && s.feasibility_polish_sweeps && dual_ratio <= 1 &&
                 (shared || (update >= next_restore && budget.passes + 4 <= budget.pass_limit));
@@ -805,11 +839,20 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
                 break;
             }
         }
+        if (budget.expired()) {
+            result.status = Status::time_limit;
+            break;
+        }
         // The optional certificate polish is specific to this port. Attempt it
         // only on a persistently infeasible primal iterate and only periodically.
         int polish = update % 8 == 0 && !primal_feasible ? s.certificate_polish_steps : 0;
-        if (auto classification =
-                cert.check(x, previous_x, lambda, old_state + n, certificate_tolerance(s), polish)) {
+        const auto classification =
+            cert.check(x, previous_x, lambda, old_state + n, certificate_tolerance(s), polish, budget);
+        if (budget.expired()) {
+            result.status = Status::time_limit;
+            break;
+        }
+        if (classification) {
             result.status = *classification;
             bool primal = *classification == Status::primal_infeasible;
             result.certificate.resize(primal ? m : n);
@@ -908,16 +951,16 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
         }
     }
     if (!full_kkt_verified && result.equality_acceptance == EqualityAcceptance::none) read_iterate();
-    auto original_qx = original.Q.multiply(result.x);
-    if (!full_kkt_verified)
+    Vector original_qx;
+    if (!full_kkt_verified && !reduction) {
+        original_qx = original.Q.multiply(result.x);
         result.residuals =
             residuals_from_products(original, result.x, result.lambda, original.A.multiply(result.x),
-                                    original_qx, original.A.transpose().multiply(result.lambda));
-    if (!reduction && result.equality_acceptance != EqualityAcceptance::quadratic_refinement) {
-        refine_saturated_point(full, s, budget, result);
-        if (result.equality_acceptance == EqualityAcceptance::quadratic_refinement)
-            original_qx = original.Q.multiply(result.x);
+                                    original_qx, budget.audit_transpose(full).multiply(result.lambda));
     }
+    // Either type of accepted correction replaces x and invalidates its product.
+    const bool refined = !reduction && refine_saturated_point(full, s, budget, result);
+    if (refined || original_qx.empty()) original_qx = original.Q.multiply(result.x);
     result.objective = original.constant;
     for (int i = 0; i < n; ++i) result.objective += result.x[i] * (0.5 * original_qx[i] + original.c[i]);
     result.inner_iterations = budget.accepted;
@@ -928,6 +971,7 @@ Result solve_on(B& device, const Problem& full, const Settings& s, const Start& 
     result.inner_checks = inner.checks;
     result.inner_batches = inner.batches;
     result.anderson_resets = anderson.resets;
+    if (verified_on_full) *verified_on_full = full_kkt_verified;
     return result;
 }
 
@@ -941,7 +985,8 @@ Result solve_with_presolve(B& device, const Problem& p, const Settings& s, const
     auto reduced = eliminate_fixed(p, start, keep_original_products);
     if (!reduced) return solve_on(device, p, s, start, began);
     reduced->problem.validate();
-    auto result = solve_on(device, p, s, reduced->start, began, &*reduced);
+    bool full_kkt_verified = false;
+    auto result = solve_on(device, p, s, reduced->start, began, &*reduced, nullptr, &full_kkt_verified);
     if (result.status == Status::dual_infeasible) {
         auto lifted = reduced->lift(result.certificate, Vector(p.Q.rows, 0));
         // The benchmark tests Qd in all original coordinates. A reduced null
@@ -950,18 +995,23 @@ Result solve_with_presolve(B& device, const Problem& p, const Settings& s, const
             Settings remaining = s;
             remaining.kkt_pass_limit = std::max(0.0, s.kkt_pass_limit - result.kkt_passes);
             remaining.outer_limit -= int(result.outer_calls);
-            auto retry = solve_on(device, p, remaining, start, began, nullptr, &result);
-            metrics::prepend(retry, result);
-            return retry;
+            if (remaining.outer_limit <= 0 || remaining.kkt_pass_limit < 1) {
+                result.status = remaining.outer_limit <= 0 ? Status::outer_limit : Status::pass_limit;
+                result.certificate.clear();
+                full_kkt_verified = false;
+            } else {
+                auto retry = solve_on(device, p, remaining, start, began, nullptr, &result);
+                metrics::prepend(retry, result);
+                return retry;
+            }
+        } else {
+            result.certificate = std::move(lifted);
         }
-        result.certificate = std::move(lifted);
     }
     // The constraint rows are retained, so their multipliers and Farkas
     // certificates already have the original dimensions.
     result.x = reduced->lift(result.x, std::move(reduced->fixed_values));
-    if (!(result.status == Status::stationary && result.equality_acceptance == EqualityAcceptance::none &&
-          (s.original_coordinate_stop || result.slack_multipliers_repaired)))
-        result.residuals = evaluate(p, result.x, result.lambda);
+    if (!full_kkt_verified) result.residuals = evaluate(p, result.x, result.lambda);
     return result;
 }
 

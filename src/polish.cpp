@@ -5,18 +5,12 @@
 
 namespace pdnqp {
 namespace {
-double length(const Vector& v) {
-    double sum = 0;
-    for (double value : v) sum += value * value;
-    return std::sqrt(sum);
-}
-
 // MINRES on a symmetrically scaled active face. The Lanczos column has three
 // nonzeros. Two previous Givens rotations and one new rotation suffice to
 // update the correction. Verification always uses the original equations.
 template <class Multiply, class Verify>
 bool minres(Vector v, int limit, Budget& budget, std::int64_t& iterations, Multiply multiply, Verify verify) {
-    const double initial = length(v);
+    const double initial = scaled_norm(v);
     if (!std::isfinite(initial)) return false;
     Vector delta(v.size(), 0);
     if (!initial) return verify(delta);
@@ -31,7 +25,7 @@ bool minres(Vector v, int limit, Budget& budget, std::int64_t& iterations, Multi
         for (std::size_t j = 0; j < v.size(); ++j) work[j] -= beta * previous[j];
         const double alpha = std::inner_product(v.begin(), v.end(), work.begin(), 0.0);
         for (std::size_t j = 0; j < v.size(); ++j) work[j] -= alpha * v[j];
-        const double next_beta = length(work);
+        const double next_beta = scaled_norm(work);
         const double first = s0 * beta;
         const double second = c1 * c0 * beta + s1 * alpha;
         const double diagonal = c1 * alpha - s1 * c0 * beta;
@@ -77,7 +71,7 @@ bool polish_active_face(const Problem& p, Start& trial, const Settings& s, Budge
     Vector dx(n), dl(m), sx(n), sl(m);
     for (int j = 0; j < n; ++j) {
         const double g = qx[j] + p.c[j] + atl[j];
-        const double tol = ct * std::max(1.0, std::abs(base.x[j]));
+        const double tol = s.abs_tol + s.rel_tol * std::max(1.0, std::abs(base.x[j]));
         if (anchors) {
             if (std::isfinite((*anchors)[j]))
                 base.x[j] = (*anchors)[j];
@@ -121,10 +115,13 @@ bool polish_active_face(const Problem& p, Start& trial, const Settings& s, Budge
     for (int j = 0; j < n; ++j) rhs[j] = -sx[j] * (qb[j] + p.c[j] + atb[j]);
     for (int i = 0; i < m; ++i) rhs[n + i] = sl[i] * (p.b[i] - ab[i]);
 
+    Vector qd(n), ad(m), atd(n);
     auto multiply = [&](const Vector& v, Vector& out) {
         for (int j = 0; j < n; ++j) dx[j] = sx[j] * v[j];
         for (int i = 0; i < m; ++i) dl[i] = sl[i] * v[n + i];
-        const auto qd = p.Q.multiply(dx), ad = p.A.multiply(dx), atd = at.multiply(dl);
+        multiply_into(p.Q, dx, qd);
+        multiply_into(p.A, dx, ad);
+        multiply_into(at, dl, atd);
         for (int j = 0; j < n; ++j) out[j] = sx[j] * (qd[j] + atd[j]);
         for (int i = 0; i < m; ++i) out[n + i] = sl[i] * ad[i] - 1e-10 * v[n + i];
     };
@@ -149,13 +146,7 @@ bool polish_active_face(const Problem& p, Start& trial, const Settings& s, Budge
                                          at.multiply(candidate.lambda));
         if (!r.passes(s) || r.primal > pt || r.stationarity > dt) return false;
         // Avoid exchanging a feasible nonconvex point for a worse stationary point.
-        if (initial.primal <= pt) {
-            long double change = 0;
-            for (int j = 0; j < n; ++j)
-                change += (static_cast<long double>(candidate.x[j]) - trial.x[j]) *
-                          (p.c[j] + 0.5L * q[j] + 0.5L * qx[j]);
-            if (!(change <= 0)) return false;
-        }
+        if (initial.primal <= pt && !(quadratic_change(p, trial.x, candidate.x, qx, q) <= 0)) return false;
         if (budget.expired()) return false;
         trial = std::move(candidate);
         checked = r;
@@ -177,12 +168,14 @@ bool try_exchange_face(const Problem& p, const Settings& s, Budget& budget, Resu
             if (q.indices[k] == i) diagonal[i] = q.values[k];
     bool found = false;
     for (int i = 0; i < q.rows; ++i) {
+        if (budget.expired()) return false;
         if (used[i] || !std::isfinite(p.upper[i]) || p.lower[i] == p.upper[i]) continue;
         for (int k = q.offsets[i]; k < q.offsets[i + 1]; ++k) {
             int j = q.indices[k];
             if (i == j || used[j] || p.lower[j] == p.upper[j] ||
                 q.values[k] <= 0.5 * diagonal[i] + 0.5 * diagonal[j])
                 continue;
+            if (!budget.available(4)) return false;
             const auto& at = budget.audit_transpose(p);
             int a = at.offsets[i], b = at.offsets[j], size = at.offsets[i + 1] - a;
             if (!size || size != at.offsets[j + 1] - b ||

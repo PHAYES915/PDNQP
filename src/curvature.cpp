@@ -20,7 +20,7 @@ struct Interval {
 bool endpoint(const Problem& p, const SparseMatrix& at, Start& point, const Vector& ax, const Vector& qx,
               Budget& budget) {
     const int n = p.Q.rows, m = p.A.rows;
-    Vector diag(n), row(m), d(n);
+    Vector diag(n), row(m), row_abs(m), d(n);
     std::vector<int> touched, stamp(m, -1), pivot(p.equalities, -1), count(n);
     Vector coeff(p.equalities);
     for (int j = 0; j < n; ++j) {
@@ -59,14 +59,19 @@ bool endpoint(const Problem& p, const SparseMatrix& at, Start& point, const Vect
                     stamp[i] = number;
                     touched.push_back(i);
                     row[i] = 0;
+                    row_abs[i] = 0;
                 }
-                row[i] += v * at.values[k];
+                const double term = v * at.values[k];
+                row[i] += term;
+                row_abs[i] += std::abs(term);
             }
         }
         for (int i : touched) {
-            if (!std::isfinite(row[i])) return;
+            if (!std::isfinite(row[i]) || !std::isfinite(row_abs[i])) return;
             if (i < p.equalities) {
-                if (std::abs(row[i]) > 64 * std::numeric_limits<double>::epsilon()) return;
+                if (std::abs(row[i]) >
+                    64 * std::numeric_limits<double>::epsilon() * std::max(1.0, row_abs[i]))
+                    return;
             } else
                 span.intersect(row[i], std::min(0., p.b[i] - ax[i]), infinity);
         }
@@ -153,16 +158,15 @@ bool curvature_refit(const Problem& p, const Settings& s, Budget& budget, Result
         ++stats.curvature_moves;
         ax = p.A.multiply(candidate.x);
         qx = p.Q.multiply(candidate.x);
-        long double delta = 0;
-        for (int j = 0; j < p.Q.rows; ++j)
-            delta += (candidate.x[j] - trial.x[j]) * (p.c[j] + 0.5L * (before[j] + qx[j]));
+        const long double delta = quadratic_change(p, trial.x, candidate.x, before, qx);
         if (!(delta < 0) || !std::isfinite(delta)) return false;
         ++stats.curvature_refits;
         // Discard inactive multipliers, then project onto signed stationarity
         // half-spaces with the new active rows and bound normals.
         Residuals checked;
+        const CachedProducts cached{&ax, &qx, nullptr};
         if (fit_active_multipliers(p, candidate.x, candidate.lambda, s, budget, stats.multiplier_fit_sweeps,
-                                   checked) &&
+                                   checked, nullptr, &cached) &&
             checked.stationarity <= s.target(initial.dual_scale) &&
             checked.primal <= s.target(initial.primal_scale) && !budget.expired()) {
             trial = std::move(candidate);

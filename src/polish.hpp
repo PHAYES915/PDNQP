@@ -4,6 +4,30 @@
 #include <cmath>
 
 namespace pdnqp {
+inline double scaled_norm(const Vector& v) {
+    double largest = 0;
+    for (double value : v) {
+        if (!std::isfinite(value)) return infinity;
+        largest = std::max(largest, std::abs(value));
+    }
+    if (largest == 0) return 0;
+    double sum = 0;
+    for (double value : v) {
+        const double scaled = value / largest;
+        sum += scaled * scaled;
+    }
+    return largest * std::sqrt(sum);
+}
+
+inline long double quadratic_change(const Problem& p, const Vector& from, const Vector& to,
+                                    const Vector& q_from, const Vector& q_to) {
+    long double sum = 0;
+    for (std::size_t j = 0; j < from.size(); ++j)
+        if (to[j] != from[j])
+            sum += (static_cast<long double>(to[j]) - from[j]) * (p.c[j] + 0.5L * q_from[j] + 0.5L * q_to[j]);
+    return sum;
+}
+
 // Count only host work after the iterate download. Do not synchronize CUDA
 // to measure time. The caller keeps the solver clock running throughout.
 struct HostTimer {
@@ -71,7 +95,7 @@ bool try_reduced_face(const Problem&, const Settings&, Budget&, Result&, Start&)
 bool try_exchange_face(const Problem&, const Settings&, Budget&, Result&, Start&);
 bool product_face(const Problem&, const Settings&, Budget&, Result&, Start&);
 bool linear_restoration(const Problem&, const Settings&, Budget&, Result&, Start&);
-void refine_saturated_point(const Problem&, const Settings&, Budget&, Result&);
+bool refine_saturated_point(const Problem&, const Settings&, Budget&, Result&);
 bool curvature_refit(const Problem&, const Settings&, Budget&, Result&, Start&);
 EqualityAcceptance try_corrections(const Problem&, Start&, const Settings&, Budget&, Result&, OuterSample*,
                                    double dual_ratio, bool fit, bool joint, bool restore, bool shared);

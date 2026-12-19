@@ -1,5 +1,6 @@
 #pragma once
 #include "execution.hpp"
+#include "residuals.hpp"
 
 namespace pdnqp {
 // The rank-one quadratic from row i has curvature sigma_i * ||A_i||^2
@@ -90,14 +91,14 @@ struct RowDecrease {
 // Equalities and violated inequalities use the primal target. For slack
 // inequalities it is the smaller of slack and multiplier that must vanish.
 struct RowViolation {
-    double distance, scale;
+    double distance, scale, slack;
     bool excess;
     PD_HD RowViolation(double image, double rhs, bool equality)
         : distance(image - rhs), scale(maximum(1, maximum(absolute(image), absolute(rhs)))),
-          excess(!equality && distance > 0) {}
+          slack(relative_slack(image, rhs)), excess(!equality && distance > 0) {}
     PD_HD double ratio(double multiplier, double primal, double complementarity) const {
-        return excess ? minimum(-multiplier, distance / scale) / complementarity
-                      : absolute(distance) / primal;
+        if (!finite(multiplier) || !finite(slack)) return infinity;
+        return excess ? minimum(-multiplier, slack) / complementarity : absolute(distance) / primal;
     }
 };
 

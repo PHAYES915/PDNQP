@@ -11,12 +11,14 @@ using EntryList = std::vector<Eigen::Triplet<double>>;
 
 // Keep the sparse bipartite graph. Forming A*A' can turn a single linking
 // column into a dense clique. Only the lower triangle is stored.
-Matrix saddle(const SparseMatrix& a, const std::vector<int>& index, int n, double ridge) {
+Matrix saddle(const SparseMatrix& a, const std::vector<int>& index, int n, double primal_ridge,
+              double dual_ridge = -1) {
+    if (dual_ridge < 0) dual_ridge = primal_ridge;
     EntryList entries;
     entries.reserve(n + a.rows + a.values.size());
-    for (int j = 0; j < n; ++j) entries.emplace_back(j, j, ridge);
+    for (int j = 0; j < n; ++j) entries.emplace_back(j, j, primal_ridge);
     for (int i = 0; i < a.rows; ++i) {
-        entries.emplace_back(n + i, n + i, -ridge);
+        entries.emplace_back(n + i, n + i, -dual_ridge);
         for (int k = a.offsets[i]; k < a.offsets[i + 1]; ++k) {
             int j = index[a.indices[k]];
             if (j >= 0) entries.emplace_back(n + i, j, a.values[k]);
@@ -38,9 +40,7 @@ bool solve_step(Factor& factor, const Matrix& mat, Array& rhs, Budget& budget, R
 }
 
 double change(const Problem& p, const Vector& from, const Vector& to, const Vector& q0, const Vector& q1) {
-    long double sum = 0;
-    for (int j = 0; j < p.Q.rows; ++j) sum += (to[j] - from[j]) * (p.c[j] + 0.5L * (q0[j] + q1[j]));
-    return double(sum);
+    return double(quadratic_change(p, from, to, q0, q1));
 }
 
 // One bounded GMRES cycle on the preconditioned free variables. The
@@ -109,9 +109,14 @@ bool correct_face(const Problem& p, Start& point, double scale, double tol, Budg
         int free = 0;
         for (int j = 0; j < n; ++j)
             if (index[j] >= 0) index[j] = free++;
-        if (!free) return false;
-        Matrix mat = saddle(p.A, index, free, 1e-8);
-        for (int j = 0; j < free; ++j) mat.coeffRef(j, j) = 1;
+        // Snapping can leave an exact vertex. There is no free system
+        // to solve, but the current multiplier may already certify it.
+        if (!free) {
+            const auto r = residuals_from_products(p, point.x, point.lambda, p.A.multiply(point.x),
+                                                   p.Q.multiply(point.x), at.multiply(point.lambda));
+            return r.passes(tol, 0) && !budget.expired();
+        }
+        Matrix mat = saddle(p.A, index, free, 1.0, 1e-8);
         Factor factor;
         factor.analyzePattern(mat);
         auto ax = p.A.multiply(point.x), qx = p.Q.multiply(point.x), aty = at.multiply(point.lambda);
@@ -193,11 +198,14 @@ bool barrier_steps(const Problem& p, Vector g, Start& vertex, Matrix& mat, Facto
         x[j] = 0.5 * p.lower[j] + 0.5 * p.upper[j];
         scale = std::max(scale, std::abs(g[j]));
     }
+    // A purely linear model has no curvature to set the quadratic scale.
+    if (quadratic && scale == 0)
+        for (double cost : p.c) scale = std::max(scale, std::abs(cost));
     if (!(scale > 0) || !std::isfinite(scale)) return false;
     for (double& v : g) v /= scale;
     if (quadratic) {
         for (int i = 0; i < m; ++i) y[i] = vertex.lambda[i] / scale;
-        for (double& h : curvature) h /= 1.5 * scale;
+        for (double& h : curvature) h = (h / scale) / 1.5;
     }
     Array rhs(n + m);
     const double tol = std::min(1e-6, 0.01 * s.target(1));
@@ -320,7 +328,7 @@ bool product_face(const Problem& p, const Settings& s, Budget& budget, Result& s
         Factor factor;
         factor.analyzePattern(mat);
         Array rhs = Array::Zero(count + m);
-        const auto fixed = p.A.multiply(point.x);
+        const Vector fixed = step == 0 ? Vector(m, 0) : p.A.multiply(point.x);
         for (int i = 0; i < m; ++i) rhs[count + i] = p.b[i] - fixed[i];
         if (!solve_step(factor, mat, rhs, budget, stats) || !budget.take_pass()) return false;
         bool pinned = false;
@@ -333,7 +341,8 @@ bool product_face(const Problem& p, const Settings& s, Budget& budget, Result& s
                     pinned = true;
                 }
             }
-        auto r = evaluate(p, point.x, point.lambda);
+        auto r = residuals_from_products(p, point.x, point.lambda, p.A.multiply(point.x),
+                                         p.Q.multiply(point.x), Vector(n, 0));
         if (r.passes(s) && !budget.expired()) {
             trial = std::move(point);
             stats.residuals = r;
@@ -432,24 +441,29 @@ bool linear_restoration(const Problem& p, const Settings& s, Budget& budget, Res
 // If the relative test permits that entire diameter, try to improve the
 // incumbent under an absolute test before returning it. Never replace a
 // verified point with a worse one or repeat a failed linear restoration.
-void refine_saturated_point(const Problem& p, const Settings& s, Budget& budget, Result& result) {
+bool refine_saturated_point(const Problem& p, const Settings& s, Budget& budget, Result& result) {
     if (result.status != Status::stationary || !result.outer_calls || result.linear_attempts || !s.abs_tol ||
         !p.equalities || p.equalities != p.A.rows || !s.feasibility_polish_sweeps || s.polish_pass_fraction ||
         !budget.available(4))
-        return;
+        return false;
     const auto& r = result.residuals;
-    if (!r.finite() || r.stationarity <= s.abs_tol) return;
+    if (!r.finite() || r.stationarity <= s.abs_tol) return false;
     const double threshold = s.target(r.dual_scale);
     for (int j = 0; j < p.Q.rows; ++j)
-        if (p.upper[j] - p.lower[j] > threshold || p.lower[j] == p.upper[j]) return;
+        if (p.upper[j] - p.lower[j] > threshold || p.lower[j] == p.upper[j]) return false;
     PolishWindow window(budget, result, s.feasibility_polish_sweeps);
     HostTimer timer{result.host_restore_seconds};
     Start trial{result.x, result.lambda};
-    if (linear_restoration(p, s, budget, result, trial)) {
+    const auto before = result.quadratic_refinements;
+    const bool accepted = linear_restoration(p, s, budget, result, trial);
+    if (accepted) {
         result.x = std::move(trial.x);
         result.lambda = std::move(trial.lambda);
-        result.equality_acceptance = EqualityAcceptance::quadratic_refinement;
+        result.equality_acceptance = result.quadratic_refinements > before
+                                         ? EqualityAcceptance::quadratic_refinement
+                                         : EqualityAcceptance::linear_restoration;
     }
     if (budget.expired()) result.status = Status::time_limit;
+    return accepted;
 }
 } // namespace pdnqp

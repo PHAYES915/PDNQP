@@ -48,7 +48,8 @@ template <class Backend> class InnerSolver {
     void check_points(bool allow_restart);
     void restart(Point);
     void set_point(Point from, Point to);
-    template <bool write> void scale_rows(const double* sigma);
+    template <bool write, bool safe = true> void scale_rows(const double* sigma);
+    template <bool safe> void write_and_mass(const double* sigma, bool weighted_mass, bool fuse_mass);
     template <class F> void for_scaling_rows(F operation, bool parallel = true, int count = -1);
     Backend& device;
     Settings settings;

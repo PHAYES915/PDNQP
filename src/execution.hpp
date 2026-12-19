@@ -20,30 +20,43 @@
 
 namespace pdnqp {
 PD_HD inline double absolute(double x) {
-    return x < 0 ? -x : x;
+    return fabs(x);
 }
 PD_HD inline double maximum(double a, double b) {
-    return a < b ? b : a;
+    return (a < b || b != b) ? b : a;
 }
 PD_HD inline double minimum(double a, double b) {
-    return a > b ? b : a;
+    return (a > b || b != b) ? b : a;
 }
 PD_HD inline bool finite(double x) {
     return x >= -DBL_MAX && x <= DBL_MAX;
 }
 PD_HD inline double clip(double x, double lower, double upper) {
-    return minimum(maximum(x, lower), upper);
+    const double clamped = x < lower ? lower : x;
+    return clamped > upper ? upper : clamped;
 }
 PD_HD inline double square(double x) {
     return x * x;
 }
 
+// A and its transpose must use exactly the same scaling. Keep the usual
+// product order and split off powers of two only for extreme factors.
+PD_HD inline double scaled_entry(double value, double left, double right, double cost = 1) {
+    const double factor = (left * right) * cost;
+    if (finite(factor) && factor >= DBL_MIN) return value * factor;
+    if (!finite(value) || !finite(left) || !finite(right) || !finite(cost)) return value * factor;
+    int a, b, c, d;
+    const double pair = frexp(left, &a) * frexp(right, &b);
+    const double product = frexp(value, &c) * (pair * frexp(cost, &d));
+    return ldexp(product, a + b + c + d);
+}
+
 template <int N, bool IsMax> struct Statistics {
     double v[N];
-    PD_HD void merge(Statistics other) {
+    PD_HD inline void merge(const Statistics& other) {
         for (int i = 0; i < N; ++i) {
             if constexpr (IsMax)
-                v[i] = (!finite(v[i]) || !finite(other.v[i])) ? infinity : maximum(v[i], other.v[i]);
+                v[i] = maximum(v[i], other.v[i]);
             else
                 v[i] += other.v[i];
         }
@@ -62,9 +75,20 @@ struct Csr {
 
     // CPU, short-row CUDA and fused dual updates must accumulate in CSR order.
     PD_HD double dot(int i, const double* x) const {
+#ifdef __CUDA_ARCH__
         double sum = 0;
         for (int k = offsets[i]; k < offsets[i + 1]; ++k) sum += values[k] * x[indices[k]];
         return sum;
+#else
+        const int* __restrict__ off = offsets;
+        const int* __restrict__ idx = indices;
+        const double* __restrict__ val = values;
+        const double* __restrict__ xp = x;
+        const int begin = off[i], end = off[i + 1];
+        double sum = 0;
+        for (int k = begin; k < end; ++k) sum += val[k] * xp[idx[k]];
+        return sum;
+#endif
     }
 };
 using Graph = std::function<void()>;
@@ -89,35 +113,42 @@ struct Cpu {
     }
     void download(void* to, const void* from, std::size_t bytes) { upload(to, from, bytes); }
     void attach(Csr&, const SparseMatrix&, bool, bool) {}
-    template <class F> void each(int size, F f) {
+    template <class F> void each_range(int begin, int end, F f) {
+        const int size = end - begin;
+        if (size <= 0) return;
 #ifdef PDNQP_OPENMP
         if (parallel(size)) {
 #pragma omp parallel for schedule(static) firstprivate(f)
-            for (int i = 0; i < size; ++i) f(i);
+            for (int i = begin; i < end; ++i) f(i);
             return;
         }
 #endif
-        for (int i = 0; i < size; ++i) f(i);
+        for (int i = begin; i < end; ++i) f(i);
     }
-    template <class R, class F> void reduce(int n, R* result, F f) {
-        R value{};
+    template <class F> void each(int size, F f) { each_range(0, size, f); }
+    template <class R, class F> void reduce_range(int begin, int end, R& value, F f) {
+        const int n = end - begin;
+        if (n <= 0) return;
 #ifdef PDNQP_OPENMP
         // Compute independent terms concurrently. Merge in exactly the serial
         // order so rounding and accept/reject decisions do not depend on team size.
         if (parallel(n)) {
             constexpr int block = 65536;
             R* terms = scratch<R>(std::min(n, block));
-            for (int start = 0; start < n;) {
-                const int count = std::min(n - start, block);
+            for (int start = begin; start < end;) {
+                const int count = std::min(end - start, block);
                 each(count, [=](int j) { terms[j] = f(start + j); });
                 for (int j = 0; j < count; ++j) value.merge(terms[j]);
                 start += count;
             }
-            *result = value;
             return;
         }
 #endif
-        for (int i = 0; i < n; ++i) value.merge(f(i));
+        for (int i = begin; i < end; ++i) value.merge(f(i));
+    }
+    template <class R, class F> void reduce(int n, R* result, F f) {
+        R value{};
+        reduce_range(0, n, value, f);
         *result = value;
     }
     void multiply(Csr matrix, const double* x, double* y) {

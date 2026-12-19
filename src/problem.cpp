@@ -94,9 +94,8 @@ SparseMatrix SparseMatrix::transpose() const {
 }
 Vector SparseMatrix::multiply(const Vector& x) const {
     require(x.size() == std::size_t(columns), "matrix-vector size mismatch");
-    Vector y(rows);
-    for (int i = 0; i < rows; ++i)
-        for (int k = offsets[i]; k < offsets[i + 1]; ++k) y[i] += values[k] * x[indices[k]];
+    Vector y;
+    multiply_into(*this, x, y);
     return y;
 }
 
@@ -105,7 +104,9 @@ void Problem::validate() const {
     A.validate();
     int n = Q.rows, m = A.rows;
     require(n > 0 && Q.columns == n && A.columns == n && equalities >= 0 && equalities <= m &&
-                std::int64_t(n) + 2LL * m - equalities < INT32_MAX,
+                std::int64_t(n) + 2LL * m - equalities < INT32_MAX &&
+                std::uint64_t(Q.values.size()) + std::uint64_t(n) + std::uint64_t(m) < INT32_MAX &&
+                std::uint64_t(A.values.size()) + 2ULL * m - equalities < INT32_MAX,
             "invalid QP dimensions");
     require(c.size() == std::size_t(n) && lower.size() == c.size() && upper.size() == c.size() &&
                 b.size() == std::size_t(m),
@@ -273,9 +274,10 @@ Settings Settings::resolved(const Problem& p) const {
     // The expanded settings are a manual configuration for exact replay.
     static_cast<SolverPolicies&>(settings) = {};
     if (settings.original_feasibility_guard || settings.balance_penalty_growth ||
-        settings.original_complementarity || settings.polish_pass_fraction ||
-        settings.feasibility_polish_sweeps || settings.curvature_objective_scaling ||
-        settings.multiplier_fit_sweeps || settings.stalled_row_growth ||
+        settings.original_complementarity || (inequalities && settings.repair_slack_multipliers) ||
+        settings.polish_pass_fraction || settings.feasibility_polish_sweeps ||
+        settings.curvature_objective_scaling || settings.multiplier_fit_sweeps ||
+        settings.stalled_row_growth ||
         ((settings.equality_face_polish_steps || settings.equality_dual_projection_sweeps) && equality))
         settings.original_coordinate_stop = 1;
     settings.validate();
@@ -291,7 +293,12 @@ bool Residuals::passes(double absolute, double relative) const {
            stationarity <= absolute + relative * dual_scale;
 }
 Residuals evaluate(const Problem& p, const Vector& x, const Vector& lambda) {
-    auto ax = p.A.multiply(x), qx = p.Q.multiply(x), atl = p.A.transpose().multiply(lambda);
+    auto ax = p.A.multiply(x), qx = p.Q.multiply(x);
+    require(lambda.size() == std::size_t(p.A.rows), "matrix-vector size mismatch");
+    Vector atl(p.A.columns, 0.0);
+    for (int i = 0; i < p.A.rows; ++i)
+        for (int k = p.A.offsets[i]; k < p.A.offsets[i + 1]; ++k)
+            atl[p.A.indices[k]] += p.A.values[k] * lambda[i];
     return residuals_from_products(p, x, lambda, ax, qx, atl);
 }
 Residuals residuals_from_products(const Problem& p, const Vector& x, const Vector& lambda, const Vector& ax,
@@ -327,6 +334,7 @@ const char* name(Status status) {
 
 Problem read_problem(const std::string& path) {
     std::ifstream f(path);
+    if (!f) throw std::runtime_error("cannot open problem file: " + path);
     std::string magic;
     int n, m, eq, nq, na;
     if (!(f >> magic >> n >> m >> eq >> nq >> na) || magic != "PDNQP1" || n <= 0 || m < 0 || eq < 0 ||

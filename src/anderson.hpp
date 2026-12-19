@@ -32,11 +32,12 @@ template <class B> class Anderson {
             delta_f.push_back(mem.make(size));
             delta_g.push_back(mem.make(size));
         }
-        // Downloads contain the lower triangle, the right-hand side and ||f||².
+        // Downloads contain the updated row/column of the Gram matrix, the right-hand side and ||f||².
         // Reserve all host scratch here so apply() never allocates in the loop.
         const auto k = std::size_t(capacity);
-        products.resize((k + 1) * (k + 2) / 2);
+        products.resize(2 * k + 1);
         dots = mem.template make<Sums<1>>(products.size());
+        cached_gram.assign(k * k, 0);
         gram.resize(k * k);
         rhs.resize(k);
     }
@@ -49,7 +50,8 @@ template <class B> class Anderson {
         if (!capacity) return false;
         auto f = residual, prev_f = last_f, prev_g = last_g;
         bool has_difference = have_last;
-        auto df = delta_f[next], dg = delta_g[next];
+        const std::size_t updated = next;
+        auto df = delta_f[updated], dg = delta_g[updated];
         device.each(size, [=] PD_HD(int i) {
             f[i] = metric.scale(i, output[i] - input[i]);
             if (has_difference) {
@@ -63,18 +65,27 @@ template <class B> class Anderson {
         if (!has_difference) return false;
         next = (next + 1) % capacity;
         count = std::min(capacity, count + 1);
+        // Only column `updated` of delta_f changed since the previous call.
         std::size_t slot = 0;
-        for (int i = 0; i < count; ++i) {
-            for (int j = 0; j <= i; ++j) dot(delta_f[i], delta_f[j], slot++);
-            dot(delta_f[i], f, slot++);
-        }
+        for (int j = 0; j < count; ++j) dot(delta_f[updated], delta_f[j], slot++);
+        for (int i = 0; i < count; ++i) dot(delta_f[i], f, slot++);
         dot(f, f, slot++);
         device.download(products.data(), dots, slot * sizeof(Sums<1>));
-        double scale = 0;
         slot = 0;
+        for (int j = 0; j < count; ++j) {
+            const double value = products[slot++].v[0];
+            if (!std::isfinite(value)) {
+                clear();
+                return false;
+            }
+            cached_gram[updated * capacity + j] = value;
+            cached_gram[j * std::size_t(capacity) + updated] = value;
+        }
+        const std::size_t stride = count;
+        double scale = 0;
         for (int i = 0; i < count; ++i) {
-            for (int j = 0; j <= i; ++j) gram[i * count + j] = products[slot++].v[0];
-            scale = std::max(scale, gram[i * count + i]);
+            for (int j = 0; j <= i; ++j) gram[i * stride + j] = cached_gram[i * std::size_t(capacity) + j];
+            scale = std::max(scale, gram[i * stride + i]);
             rhs[i] = products[slot++].v[0];
         }
         double residual_sq = products[slot].v[0];
@@ -87,22 +98,29 @@ template <class B> class Anderson {
             return false;
         }
         last_applied = false;
-        if (!(scale > 0) || !std::isfinite(scale) || !std::isfinite(residual_sq)) return false;
+        if (!std::isfinite(scale) || !std::isfinite(residual_sq)) {
+            clear();
+            return false;
+        }
+        if (!(scale > 0)) return false;
         // Scale-relative Tikhonov regularization stabilizes dependent differences.
-        for (int i = 0; i < count; ++i) gram[i * count + i] += ridge * scale;
+        for (int i = 0; i < count; ++i) gram[i * stride + i] += ridge * scale;
         for (int i = 0; i < count; ++i) {
             for (int j = 0; j <= i; ++j) {
-                double value = gram[i * count + j];
-                for (int k = 0; k < j; ++k) value -= gram[i * count + k] * gram[j * count + k];
-                if (i == j && !(value > 0)) return false;
-                gram[i * count + j] = i == j ? std::sqrt(value) : value / gram[j * count + j];
+                double value = gram[i * stride + j];
+                for (int k = 0; k < j; ++k) value -= gram[i * stride + k] * gram[j * stride + k];
+                if (!std::isfinite(value) || (i == j && !(value > 0))) {
+                    clear();
+                    return false;
+                }
+                gram[i * stride + j] = i == j ? std::sqrt(value) : value / gram[j * stride + j];
             }
-            for (int j = 0; j < i; ++j) rhs[i] -= gram[i * count + j] * rhs[j];
-            rhs[i] /= gram[i * count + i];
+            for (int j = 0; j < i; ++j) rhs[i] -= gram[i * stride + j] * rhs[j];
+            rhs[i] /= gram[i * stride + i];
         }
         for (int i = count - 1; i >= 0; --i) {
-            for (int j = i + 1; j < count; ++j) rhs[i] -= gram[j * count + i] * rhs[j];
-            rhs[i] /= gram[i * count + i];
+            for (int j = i + 1; j < count; ++j) rhs[i] -= gram[j * stride + i] * rhs[j];
+            rhs[i] /= gram[i * stride + i];
         }
         auto step = correction;
         fill(device, size, step, 0);
@@ -111,10 +129,11 @@ template <class B> class Anderson {
             double coefficient = rhs[j];
             device.each(size, [=] PD_HD(int i) { step[i] += coefficient * column[i]; });
         }
-        // Use the same norm for the fit and the correction safeguard.
+        // Use the same norm for the fit and the correction safeguard. Compare
+        // roots so max_gain^2 * residual_sq cannot overflow to +inf.
         device.reduce(size, dots, [=] PD_HD(int i) { return Sums<1>{{square(metric.scale(i, step[i]))}}; });
         const double step_sq = read_scalar(device, dots).v[0];
-        if (!std::isfinite(step_sq) || !(step_sq <= max_gain * max_gain * residual_sq)) {
+        if (!std::isfinite(step_sq) || !(std::sqrt(step_sq) <= max_gain * std::sqrt(residual_sq))) {
             clear();
             return false;
         }
@@ -138,6 +157,6 @@ template <class B> class Anderson {
     std::vector<double*> delta_f, delta_g;
     Sums<1>* dots{};
     std::vector<Sums<1>> products;
-    Vector gram, rhs;
+    Vector cached_gram, gram, rhs;
 };
 } // namespace pdnqp

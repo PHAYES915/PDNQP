@@ -1,5 +1,6 @@
 #pragma once
 #include "equality_polish.hpp"
+#include "polish.hpp"
 #include "budget.hpp"
 #include "residuals.hpp"
 
@@ -31,13 +32,26 @@ inline bool polish_equality_face(const Problem& p, Vector& x, Vector& lambda, co
             double diagonal = 0;
             for (int k = p.Q.offsets[j]; k < p.Q.offsets[j + 1]; ++k)
                 if (p.Q.indices[k] == j) diagonal = p.Q.values[k];
-            // On a concave or linear coordinate, move downhill only when
-            // the corresponding box endpoint is finite.
-            double next = gradient > 0 ? p.lower[j] : p.upper[j];
-            if (diagonal > 0) next = std::clamp(value - gradient / diagonal, p.lower[j], p.upper[j]);
-            const double step = next - value;
-            const double decrease = step * (gradient + 0.5 * diagonal * step);
+            double next = value, decrease = 0;
+            if (diagonal > 0) {
+                next = std::clamp(value - gradient / diagonal, p.lower[j], p.upper[j]);
+                const double step = next - value;
+                decrease = step * (gradient + 0.5 * diagonal * step);
+            } else {
+                // On a concave or linear coordinate, the minimum on a finite box
+                // lies at one of the endpoints; compare both to escape saddles.
+                for (double bound : {p.lower[j], p.upper[j]}) {
+                    if (!std::isfinite(bound)) continue;
+                    const double step = bound - value;
+                    const double candidate_decrease = step * (gradient + 0.5 * diagonal * step);
+                    if (std::isfinite(candidate_decrease) && candidate_decrease < decrease) {
+                        next = bound;
+                        decrease = candidate_decrease;
+                    }
+                }
+            }
             if (!std::isfinite(next) || !std::isfinite(decrease) || decrease >= 0) continue;
+            const double step = next - value;
             candidate[j] = next;
             changed = moved = true;
             // Q is symmetric. Its j-th CSR row supplies the changed column.
@@ -51,12 +65,7 @@ inline bool polish_equality_face(const Problem& p, Vector& x, Vector& lambda, co
         qx = p.Q.multiply(candidate);
         // Check the full quadratic difference, independent of the incremental
         // gradient updates and without subtracting two large objective values.
-        long double difference = 0;
-        for (std::size_t j = 0; j < x.size(); ++j) {
-            if (candidate[j] != x[j])
-                difference += (static_cast<long double>(candidate[j]) - x[j]) *
-                              (p.c[j] + 0.5L * original_qx[j] + 0.5L * qx[j]);
-        }
+        const long double difference = quadratic_change(p, x, candidate, original_qx, qx);
         if (!std::isfinite(difference) || difference > 0) return false;
     }
     Vector multipliers = lambda;

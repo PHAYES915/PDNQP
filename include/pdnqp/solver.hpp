@@ -243,6 +243,8 @@ struct Result {
 };
 
 Problem read_problem(const std::string& path);
+// Evaluates primal and bound violations and projected stationarity.
+// Callers must check inequality multiplier signs and complementarity separately.
 Residuals evaluate(const Problem& problem, const Vector& x, const Vector& lambda);
 Result solve(const Problem& problem, const Settings& settings = {}, Backend backend = Backend::cpu,
              const Start& start = {});

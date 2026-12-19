@@ -1,5 +1,6 @@
 #pragma once
 #include "execution.hpp"
+#include "residuals.hpp"
 
 namespace pdnqp {
 
@@ -21,8 +22,10 @@ struct OuterPoint {
             split = absolute(split_residual[i]);
             active_split = active[i] ? split : 0;
             // A slack inequality can retain a multiplier after an inexact solve.
-            if (i >= equalities && slack > 0 && lambda[i] < 0)
-                complementarity = minimum(-lambda[i], slack / primal_scale);
+            if (!finite(lambda[i]))
+                complementarity = infinity;
+            else if (i >= equalities && slack > 0 && lambda[i] < 0)
+                complementarity = minimum(-lambda[i], relative_slack(ax[i], b[i]));
         }
         if (i < variables) {
             dual = absolute(x[i] - clip(x[i] - qx[i] - c[i] - atl[i], lower[i], upper[i]));
@@ -80,11 +83,12 @@ struct OuterAndOriginalResiduals {
         // Scaling can hide either original slack or multiplier magnitude.
         if (coordinates.cost_scale_for_complementarity > 0 && i >= point.equalities && i < point.rows) {
             double ax = coordinates.row_image(point.ax[i], i);
-            double slack =
-                (ax - coordinates.b[i]) / maximum(1, maximum(absolute(ax), absolute(coordinates.b[i])));
             double lambda =
                 (point.lambda[i] / coordinates.inverse_row[i]) / coordinates.cost_scale_for_complementarity;
-            scaled.v[7] = maximum(coordinates.original_only ? 0 : scaled.v[7], minimum(-lambda, slack));
+            const double term = finite(ax) && finite(lambda)
+                                    ? minimum(-lambda, relative_slack(ax, coordinates.b[i]))
+                                    : infinity;
+            scaled.v[7] = maximum(coordinates.original_only ? 0 : scaled.v[7], term);
         }
         return {{scaled.v[0], scaled.v[1], scaled.v[2], scaled.v[3], scaled.v[4], scaled.v[5], scaled.v[6],
                  scaled.v[7], original.v[0], original.v[1], original.v[2], original.v[3]}};

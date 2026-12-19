@@ -1,4 +1,5 @@
 #include "equality_polish.hpp"
+#include "polish.hpp"
 #include "budget.hpp"
 #include "residuals.hpp"
 
@@ -9,7 +10,7 @@ bool EqualityStall::due(const Residuals& r, const Settings& s) {
     constexpr int windows[] = {32, 128, 512, 2048};
     const double relative_error = r.stationarity / s.target(r.dual_scale);
     if (attempts == 4) return false;
-    if (r.primal > s.target(r.primal_scale) || relative_error > 8) {
+    if (!r.finite() || r.primal > s.target(r.primal_scale) || !(relative_error <= 8)) {
         reference = infinity;
         without_progress = 0;
         return false;
@@ -30,19 +31,8 @@ namespace {
 // Normalize without squaring unscaled components. A zero Lanczos vector is
 // a normal termination condition for LSQR, including rank-deficient systems.
 double normalize(Vector& v) {
-    double largest = 0;
-    for (double value : v) {
-        if (!std::isfinite(value)) return infinity;
-        largest = std::max(largest, std::abs(value));
-    }
-    if (largest == 0) return 0;
-    double sum = 0;
-    for (double value : v) {
-        double scaled = value / largest;
-        sum += scaled * scaled;
-    }
-    double norm = largest * std::sqrt(sum);
-    if (std::isfinite(norm))
+    const double norm = scaled_norm(v);
+    if (norm > 0 && std::isfinite(norm))
         for (double& value : v) value /= norm;
     return norm;
 }
@@ -50,11 +40,33 @@ double normalize(Vector& v) {
 // LSQR (Paige and Saunders, 1982), started at zero. T holds either normalized
 // stationarity equations or weighted feasibility equations.
 // Each bidiagonalization step uses only T and T-transpose sparse products.
-Vector multiplier_step(const SparseMatrix& T, Vector u, int steps, Budget& budget, std::int64_t& iterations) {
+Vector multiplier_step(const SparseMatrix& T, Vector u, int steps, Budget& budget, std::int64_t& iterations,
+                       const SparseMatrix* transpose_ptr = nullptr, const Vector* col_weights = nullptr) {
     double beta = normalize(u);
     if (!(beta > 0) || !std::isfinite(beta) || !budget.take_pass()) return {};
-    const auto transpose = T.transpose();
-    Vector v = transpose.multiply(u);
+    SparseMatrix local_transpose;
+    if (!transpose_ptr) {
+        local_transpose = T.transpose();
+        transpose_ptr = &local_transpose;
+    }
+    const SparseMatrix& transpose = *transpose_ptr;
+    Vector weighted_v;
+    if (col_weights) weighted_v.resize(T.columns);
+    auto apply_t = [&](const Vector& in, Vector& out) {
+        if (col_weights) {
+            for (int i = 0; i < T.columns; ++i) weighted_v[i] = (*col_weights)[i] * in[i];
+            multiply_into(T, weighted_v, out);
+        } else {
+            multiply_into(T, in, out);
+        }
+    };
+    auto apply_tt = [&](const Vector& in, Vector& out) {
+        multiply_into(transpose, in, out);
+        if (col_weights)
+            for (int i = 0; i < T.columns; ++i) out[i] *= (*col_weights)[i];
+    };
+    Vector v, next_u(T.rows), next_v(T.columns);
+    apply_tt(u, v);
     double alpha = normalize(v);
     if (!(alpha > 0) || !std::isfinite(alpha)) return {};
     Vector direction = v, step(T.columns, 0);
@@ -62,12 +74,12 @@ Vector multiplier_step(const SparseMatrix& T, Vector u, int steps, Budget& budge
     for (int k = 0; k < steps; ++k) {
         // Leave one pass for the original-coordinate acceptance check.
         if (!budget.take_pass(1)) break;
-        auto next_u = T.multiply(v);
+        apply_t(v, next_u);
         for (int j = 0; j < T.rows; ++j) next_u[j] -= alpha * u[j];
         beta = normalize(next_u);
         if (!std::isfinite(beta)) return {};
         u.swap(next_u);
-        auto next_v = transpose.multiply(u);
+        apply_tt(u, next_v);
         for (int i = 0; i < T.columns; ++i) next_v[i] -= beta * v[i];
         alpha = normalize(next_v);
         if (!std::isfinite(alpha)) return {};
@@ -77,9 +89,11 @@ Vector multiplier_step(const SparseMatrix& T, Vector u, int steps, Budget& budge
         double cosine = rho_bar / rho, sine = beta / rho;
         const double step_size = cosine * phi_bar / rho;
         const double direction_weight = sine * alpha / rho;
+        if (!std::isfinite(step_size) || !std::isfinite(direction_weight)) return {};
         for (int i = 0; i < T.columns; ++i) {
             step[i] += step_size * direction[i];
             direction[i] = v[i] - direction_weight * direction[i];
+            if (!std::isfinite(step[i]) || !std::isfinite(direction[i])) return {};
         }
         phi_bar *= sine;
         rho_bar = -cosine * alpha;
@@ -142,7 +156,7 @@ EqualityAcceptance fit_multipliers(const Problem& p, const Vector& x, Vector& la
         if (!budget.take_pass()) break;
         for (std::size_t i = 0; i < trial.size(); ++i) trial[i] = lambda[i] + fraction * step[i];
         auto checked = residuals_from_products(p, x, trial, ax, qx, at.multiply(trial));
-        if (checked.passes(s) && (!face_result || checked.stationarity <= target) && !budget.expired()) {
+        if (checked.passes(s) && checked.stationarity <= target && !budget.expired()) {
             lambda.swap(trial);
             if (face_result) *face_result = checked;
             return EqualityAcceptance::polished_multipliers;
@@ -167,7 +181,7 @@ bool fit_equality_face_multipliers(const Problem& p, const Vector& x, Vector& la
 
 static bool project_multipliers(const Problem&, const Vector&, Vector&, const Settings&, Budget&,
                                 std::int64_t&, Residuals&, bool, double dual_cap = infinity,
-                                Result* shared = nullptr);
+                                Result* shared = nullptr, const CachedProducts* cached = nullptr);
 
 // Correct a stalled primal point in a private copy. LSQR resolves coupled
 // rows that alternate projections can leave almost unchanged. After clipping,
@@ -178,9 +192,10 @@ bool restore_equalities(const Problem& p, Start& trial, const Settings& s, Budge
     if (!p.equalities || p.equalities != p.A.rows || !limit || !budget.take_pass()) return false;
     Vector x = trial.x;
     std::int64_t fit_used = 0;
-    const auto atl = budget.audit_transpose(p).multiply(trial.lambda);
-    auto ax = p.A.multiply(x);
-    const auto initial = residuals_from_products(p, x, trial.lambda, ax, p.Q.multiply(x), atl);
+    const auto& at = budget.audit_transpose(p);
+    const auto atl = at.multiply(trial.lambda);
+    Vector ax = p.A.multiply(x), qx = p.Q.multiply(x);
+    const auto initial = residuals_from_products(p, x, trial.lambda, ax, qx, atl);
     const double dual_target = s.target(initial.dual_scale);
     if (!(initial.stationarity <= dual_target) || !std::isfinite(dual_target)) return false;
     Vector weights(x.size(), 1), rhs(ax.size());
@@ -188,23 +203,25 @@ bool restore_equalities(const Problem& p, Start& trial, const Settings& s, Budge
     for (int stage = 0; stage < 4; ++stage) {
         if (!budget.available(3) || sweeps - start >= limit) break;
         for (int i = 0; i < p.A.rows; ++i) rhs[i] = p.b[i] - ax[i];
-        auto matrix = p.A;
-        for (int j = 0; j < matrix.columns; ++j) {
+        for (int j = 0; j < p.A.columns; ++j) {
             const double room = std::min(x[j] - p.lower[j], p.upper[j] - x[j]);
             if (p.lower[j] == p.upper[j])
                 weights[j] = 0;
             else if (stage)
                 weights[j] = std::clamp(10 * room / std::max(1.0, std::abs(x[j])), 1e-4, 1.0);
         }
-        for (std::size_t k = 0; k < matrix.values.size(); ++k) matrix.values[k] *= weights[matrix.indices[k]];
         const int remaining = limit - int(sweeps - start);
         const int steps = 1 + (remaining - 1) / (4 - stage);
-        auto step = multiplier_step(matrix, rhs, steps, budget, sweeps);
+        auto step = multiplier_step(p.A, rhs, steps, budget, sweeps, &at, &weights);
         if (step.empty() || !budget.take_pass()) return false;
-        for (std::size_t j = 0; j < x.size(); ++j)
-            x[j] = std::clamp(x[j] + weights[j] * step[j], p.lower[j], p.upper[j]);
-        ax = p.A.multiply(x);
-        auto candidate = residuals_from_products(p, x, trial.lambda, ax, p.Q.multiply(x), atl);
+        for (std::size_t j = 0; j < x.size(); ++j) {
+            const double moved = x[j] + weights[j] * step[j];
+            if (!std::isfinite(moved)) return false;
+            x[j] = std::clamp(moved, p.lower[j], p.upper[j]);
+        }
+        multiply_into(p.A, x, ax);
+        multiply_into(p.Q, x, qx);
+        auto candidate = residuals_from_products(p, x, trial.lambda, ax, qx, atl);
         // Both the initial and current dual tolerances must pass. Commit x
         // only together with a verified multiplier vector.
         if (candidate.passes(s) && candidate.stationarity <= dual_target && !budget.expired()) {
@@ -217,8 +234,9 @@ bool restore_equalities(const Problem& p, Start& trial, const Settings& s, Budge
             Settings fit = s;
             fit.multiplier_fit_sweeps = s.restoration_refit_sweeps - int(fit_used);
             const auto before = fit_used;
-            const bool success =
-                project_multipliers(p, x, trial.lambda, fit, budget, fit_used, checked, true, dual_target);
+            const CachedProducts cached{&ax, &qx, &atl};
+            const bool success = project_multipliers(p, x, trial.lambda, fit, budget, fit_used, checked, true,
+                                                     dual_target, nullptr, &cached);
             if (stats) {
                 ++stats->restoration_refits;
                 stats->restoration_fit_sweeps += fit_used - before;
@@ -234,14 +252,17 @@ bool restore_equalities(const Problem& p, Start& trial, const Settings& s, Budge
 
 static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
                                 Budget& budget, std::int64_t& sweeps, Residuals& checked, bool active_fit,
-                                double dual_cap, Result* shared) {
+                                double dual_cap, Result* shared, const CachedProducts* cached) {
     const int limit = active_fit ? s.multiplier_fit_sweeps : s.equality_dual_projection_sweeps;
     if ((!limit && !(shared && s.repair_slack_multipliers)) || !p.A.rows ||
         (!active_fit && p.equalities != p.A.rows) || !budget.take_pass())
         return false;
     const auto& at = budget.audit_transpose(p);
-    const auto ax = p.A.multiply(x), qx = p.Q.multiply(x);
-    auto initial = residuals_from_products(p, x, lambda, ax, qx, at.multiply(lambda));
+    Vector local_ax, local_qx, local_atl;
+    const Vector& ax = cached && cached->ax ? *cached->ax : (local_ax = p.A.multiply(x));
+    const Vector& qx = cached && cached->qx ? *cached->qx : (local_qx = p.Q.multiply(x));
+    const Vector& atl = cached && cached->atl ? *cached->atl : (local_atl = at.multiply(lambda));
+    auto initial = residuals_from_products(p, x, lambda, ax, qx, atl);
     if (!std::isfinite(initial.stationarity) || !std::isfinite(initial.dual_scale) ||
         !std::isfinite(initial.primal) || initial.primal > s.target(initial.primal_scale))
         return false;
@@ -334,6 +355,7 @@ static bool project_multipliers(const Problem& p, const Vector& x, Vector& lambd
             for (int k = at.offsets[j]; k < at.offsets[j + 1]; ++k) {
                 int i = at.indices[k];
                 trial[i] -= step * (at.values[k] * row_factor[i]) * row_factor[i];
+                if (!std::isfinite(trial[i])) return false;
                 if (i >= p.equalities && trial[i] > 0) trial[i] = 0;
             }
         }
@@ -360,8 +382,9 @@ bool project_equality_multipliers(const Problem& p, const Vector& x, Vector& lam
 }
 
 bool fit_active_multipliers(const Problem& p, const Vector& x, Vector& lambda, const Settings& s,
-                            Budget& budget, std::int64_t& sweeps, Residuals& checked, Result* shared) {
-    return project_multipliers(p, x, lambda, s, budget, sweeps, checked, true, infinity, shared);
+                            Budget& budget, std::int64_t& sweeps, Residuals& checked, Result* shared,
+                            const CachedProducts* cached) {
+    return project_multipliers(p, x, lambda, s, budget, sweeps, checked, true, infinity, shared, cached);
 }
 
 bool try_equality_face_start(const Problem& p, const Settings& s, Budget& budget, std::int64_t& iterations,

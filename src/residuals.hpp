@@ -1,11 +1,21 @@
 #pragma once
-#include "pdnqp/solver.hpp"
-#include <algorithm>
-#include <cmath>
+#include "execution.hpp"
 
 namespace pdnqp {
-inline double relative_slack(double image, double rhs) {
-    return (image - rhs) / std::max({1.0, std::abs(image), std::abs(rhs)});
+PD_HD inline double relative_slack(double image, double rhs) {
+    const double scale = maximum(1, maximum(absolute(image), absolute(rhs)));
+    const double difference = image - rhs;
+    return finite(difference) ? difference / scale : image / scale - rhs / scale;
+}
+
+// Reuse work vectors for repeated products. The input and output must be distinct.
+inline void multiply_into(const SparseMatrix& a, const Vector& x, Vector& out) {
+    out.resize(a.rows);
+    for (int i = 0; i < a.rows; ++i) {
+        double sum = 0;
+        for (int k = a.offsets[i]; k < a.offsets[i + 1]; ++k) sum += a.values[k] * x[a.indices[k]];
+        out[i] = sum;
+    }
 }
 
 // Use the same Section 4.1 check when several multiplier candidates share x, Ax and Qx.

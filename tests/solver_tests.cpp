@@ -1,6 +1,7 @@
 #include "pdnqp/solver.hpp"
 #include "adaptive_penalty.hpp"
 #include "anderson.hpp"
+#include "certificates.hpp"
 #include "equality_polish.hpp"
 #include "equality_face.hpp"
 #include "inner_solver.hpp"
@@ -44,6 +45,89 @@ void stationary(const Result& r, double tol) {
     check(r.residuals.passes(tol, tol), "original-space KKT");
 }
 
+void test_scaling_and_sparse_products() {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    check(std::isnan(maximum(0, nan)) && std::isnan(minimum(0, nan)) && std::isnan(maximum(nan, 0)) &&
+              std::isnan(minimum(nan, 0)) && std::isnan(clip(nan, -1, 1)),
+          "a NaN cannot disappear during a bound projection");
+    check(relative_slack(1e308, -1e308) == 2 && RowViolation(1e308, -1e308, false).ratio(-3, 1, 1) == 2,
+          "opposite finite extremes give a finite relative slack");
+    const double tiny = std::numeric_limits<double>::denorm_min();
+    const double large = 1 / std::sqrt(tiny);
+    check(scaled_entry(tiny, large, large) == 1 && scaled_entry(large, tiny, large) == 1,
+          "representable products survive extreme scaling");
+    auto p = make(2, {{0, 1, 1e200}, {1, 0, 1e200}}, {0, 0}, 2, {{0, 0, 1e-300}, {1, 1, 1e300}}, {0, 0}, 1,
+                  {-1, -1}, {1, 1});
+    const auto scaled = scale_problem(p, {0, 0}, Settings{});
+    scaled.problem.validate();
+    check(std::abs(scaled.inverse_gamma / 1e200 - 1.01) < 1e-12,
+          "the scaled Hessian stays symmetric and its Lanczos shift is finite");
+    p.Q = SparseMatrix::from_entries(2, 2, {{0, 0, -2}, {0, 1, 3}, {1, 0, 3}});
+    const auto h = inner_hessian(p, 2), a = inner_constraints(p);
+    h.validate();
+    a.validate();
+    check(h.offsets == std::vector<int>({0, 1, 3, 3, 4, 5}) &&
+              h.multiply({1, 2, 3, 4, 5}) == Vector({6, 7, 0, 4, 5}) &&
+              a.multiply({0, 0, 3, 4, 5}) == Vector({-4, -8}),
+          "inner CSR merges cancelled and missing diagonals and places slack and residual columns");
+    p.b[0] = 1e300;
+    bool rejected = false;
+    try {
+        scale_problem(p, {0, 0}, Settings{});
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected, "a nonfinite scaled right-hand side is rejected before iteration");
+    {
+        auto ext = make(2, {{0, 1, 1e200}, {1, 0, 1e200}}, {0, 0}, 2, {{0, 0, 1e-300}, {1, 1, 1e300}},
+                        {0, 0}, 1, {-1, -1}, {1, 1});
+        Cpu cpu;
+        Arena<Cpu> arena(cpu);
+        InnerSolver<Cpu> inner(arena, ext, 1.0, Settings{});
+        const Vector sigma(2, 1.0);
+        inner.equilibrate(sigma.data());
+        const auto& a = inner.data;
+        double h01 = 0, h10 = 0;
+        for (int i = 0; i < a.size; ++i) {
+            check(std::isfinite(a.primal_mass[i]) && a.primal_mass[i] > 0,
+                  "equilibrate produces finite positive primal mass under extreme scaling");
+            for (int k = a.H.offsets[i]; k < a.H.offsets[i + 1]; ++k) {
+                check(std::isfinite(a.H.values[k]), "equilibrate produces finite H entries");
+                if (i == 0 && a.H.indices[k] == 1) h01 = a.H.values[k];
+                if (i == 1 && a.H.indices[k] == 0) h10 = a.H.values[k];
+            }
+        }
+        check(h01 == h10 && std::isfinite(h01) && h01 != 0,
+              "equilibrate keeps extreme-scaled H symmetric");
+        for (int i = 0; i < a.m; ++i)
+            check(std::isfinite(a.dual_mass[i]) && a.dual_mass[i] > 0,
+                  "equilibrate produces finite positive dual mass under extreme scaling");
+    }
+}
+
+void test_certificate_budget() {
+    // Inconsistent equalities x=0 and x=1, with a second column at a different scale.
+    auto p = make(2, {}, {0, 0}, 3, {{0, 0, 1}, {1, 0, 1}, {2, 1, 4}}, {0, 1, 0}, 3, {-infinity, -infinity},
+                  {infinity, infinity});
+    Cpu cpu;
+    Arena<Cpu> arena(cpu);
+    const Vector column(2, 1), row(3, 1), x(2), lambda{0, -1, 2}, previous(3);
+    Certificates<Cpu> cert(arena, arena.matrix(p.Q), arena.matrix(p.A), arena.matrix(p.A.transpose()), p,
+                           column.data(), row.data(), p.c.data(), p.b.data(), p.lower.data(), p.upper.data(),
+                           1, 8);
+    Budget budget{Clock::now(), 0, 1};
+    auto classify = [&] {
+        return cert.check(x.data(), x.data(), lambda.data(), previous.data(), 1e-8, 1, budget);
+    };
+    check(!classify() && budget.passes == 0, "skip an expired certificate check");
+    budget = {Clock::now(), infinity, 0};
+    check(!classify() && cert.affine_budget == 8, "preserve an unused affine projection allowance");
+    budget.pass_limit = 1;
+    check(classify() == Status::primal_infeasible && budget.passes == 1 && cert.affine_budget == 0 &&
+              cert.dl[0] == 1 && cert.dl[1] == -1 && cert.dl[2] == 0,
+          "a single charged projection yields a normalized separating certificate");
+}
+
 void test_equality_polish() {
     // Two proportional equality rows give a rank-deficient multiplier system.
     auto p = make(2, {}, {-2, 0}, 2, {{0, 0, 1}, {1, 0, 2}}, {0, 0}, 2,
@@ -80,6 +164,20 @@ void test_equality_polish() {
     budget.pass_limit = infinity;
     budget.seconds = 0;
     check(audit() == EqualityAcceptance::none && budget.passes == passes + 1, "expired audit skips work");
+    // Anti-inflation guard also applies to audit_equality_point (not only face fitting).
+    auto inflated = make(3, {}, {-1, 0, 0.02}, 1, {{0, 0, 0.001}, {0, 1, 1e6}}, {0}, 1,
+                         {-infinity, 0, -infinity}, {infinity, 0, infinity});
+    budget.seconds = infinity;
+    lambda = {0};
+    check(audit_equality_point(inflated, {0, 0, 0}, lambda, s, budget, iterations) ==
+                  EqualityAcceptance::none &&
+              lambda[0] == 0,
+          "audit_equality_point cannot pass by inflating dual_scale");
+    EqualityStall stall;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (int i = 0; i < 64; ++i)
+        check(!stall.due({0, nan, 1, 1}, s) && !stall.due({nan, 0, 1, 1}, s),
+              "NaN residuals must not advance EqualityStall");
 }
 
 void test_reduced_face() {
@@ -154,6 +252,16 @@ void test_reduced_face() {
           "failed private trial resumes from the original start");
     p.b[0] = 1;
     check(solve(p, s).polish_attempts == 0, "nonzero first equality bypasses the reduction");
+    // Heterogeneous row scales on a feasible cold start with a tight-row paired slack.
+    auto scaled_pair = make(
+        4, {{2, 2, 1}}, {0, 1, -2, .75}, 5,
+        {{0, 0, 2}, {0, 1, 1}, {1, 2, -1}, {1, 3, 1}, {2, 2, 1}, {2, 3, 1}, {3, 2, -1e-12}, {4, 2, -1e8}},
+        {0, 0, 0, -1e-12, -1e8}, 1, {-infinity, -infinity, -5, 0}, {0, 0, 5, infinity});
+    auto sr = solve(scaled_pair, s);
+    stationary(sr, s.abs_tol);
+    check(sr.equality_acceptance == EqualityAcceptance::reduced_face &&
+              evaluate(scaled_pair, sr.x, sr.lambda).passes(s.abs_tol, 0),
+          "reduced face handles heterogeneous unpaired row scales");
 }
 
 void test_exchange_face(Backend backend) {
@@ -229,13 +337,16 @@ void test_face_repairs(Backend backend) {
     check(incumbent.residuals.passes(s) && incumbent.residuals.stationarity > .3,
           "shifted objective exposes projection saturation");
     Budget capped{Clock::now(), infinity, 5};
-    refine_saturated_point(shifted, s, capped, incumbent);
-    check(incumbent.x[0] == .5 && incumbent.lambda[0] == 999999. && capped.passes <= 5,
+    check(!refine_saturated_point(shifted, s, capped, incumbent) && incumbent.x[0] == .5 &&
+              incumbent.lambda[0] == 999999. && capped.passes <= 5,
           "preserve the incumbent on a truncated refinement");
     incumbent.linear_attempts = 0;
     Budget fresh{Clock::now(), infinity, 1000};
-    refine_saturated_point(shifted, s, fresh, incumbent);
-    check(incumbent.equality_acceptance == EqualityAcceptance::quadratic_refinement &&
+    check(refine_saturated_point(shifted, s, fresh, incumbent) &&
+              incumbent.equality_acceptance == (incumbent.quadratic_refinements
+                                                    ? EqualityAcceptance::quadratic_refinement
+                                                    : EqualityAcceptance::linear_restoration) &&
+              std::abs(incumbent.x[0] - .6) < s.abs_tol &&
               evaluate(shifted, incumbent.x, incumbent.lambda).passes(s.abs_tol, 0),
           "a saturated nominal pass triggers an absolute correction");
     trial = {{0, 0}, {0}};
@@ -243,12 +354,56 @@ void test_face_repairs(Backend backend) {
     check(!linear_restoration(shifted, s, exhausted, stats, trial) && exhausted.passes <= 5 &&
               trial.x == Vector({0, 0}) && trial.lambda == Vector({0}),
           "incomplete correction preserves both vectors");
+    // A large cost gap makes the linear phase sufficient. Check the objective
+    // against the final point, including both diagonal Hessian terms.
+    auto linear = shifted;
+    linear.c[1] = -1.01e6;
+    auto restored = solve(linear, s, backend);
+    const double a = restored.x[0], b = restored.x[1];
+    check(restored.status == Status::stationary && restored.quadratic_refinements == 0 &&
+              restored.equality_acceptance == EqualityAcceptance::linear_restoration &&
+              evaluate(linear, restored.x, restored.lambda).passes(s.abs_tol, 0) &&
+              std::abs(restored.objective - (a * (a + linear.c[0]) + b * (b + linear.c[1]))) < 1e-8,
+          "linear restoration reports the objective of the accepted point");
+    // With a smaller gap, snapping the quadratic candidate leaves no free variables.
+    auto vertex_exact =
+        make(2, {{0, 0, 2}, {1, 1, 2}}, {-1e6, -1e6 - 10}, 1, {{0, 0, 1}, {0, 1, 1}}, {1}, 1, {0, 0}, {1, 1});
+    incumbent = {};
+    incumbent.x = {.5, .5};
+    incumbent.lambda = {1e6 + 4};
+    incumbent.status = Status::stationary;
+    incumbent.outer_calls = 1;
+    incumbent.residuals = evaluate(vertex_exact, incumbent.x, incumbent.lambda);
+    fresh = {Clock::now(), infinity, 1000};
+    check(refine_saturated_point(vertex_exact, s, fresh, incumbent) && incumbent.quadratic_refinements == 1 &&
+              incumbent.equality_acceptance == EqualityAcceptance::quadratic_refinement &&
+              incumbent.x == Vector({0, 1}) &&
+              evaluate(vertex_exact, incumbent.x, incumbent.lambda).passes(s.abs_tol, 0),
+          "quadratic refinement verifies a fully pinned vertex");
+    // Unequal curvatures and a feasible start exercise the quadratic correction.
+    auto tiny_q = make(2, {{0, 0, .02}, {1, 1, .14}}, {-1e4, -1e4 - .044}, 1, {{0, 0, 1}, {0, 1, 1}}, {1}, 1,
+                       {0, 0}, {1, 1});
+    trial = {{.5, .5}, {9999.988}};
+    const auto qref_before = stats.quadratic_refinements;
+    Budget interior{Clock::now(), infinity, 256};
+    check(linear_restoration(tiny_q, s, interior, stats, trial) &&
+              stats.quadratic_refinements > qref_before && std::abs(trial.x[0] - .6) < s.abs_tol &&
+              std::abs(trial.x[1] - .4) < s.abs_tol &&
+              evaluate(tiny_q, trial.x, trial.lambda).passes(s.abs_tol, 0),
+          "linear_restoration scales when ||Q|| << ||c||");
     auto weighted =
         make(2, {{0, 0, -1}, {1, 1, -1}}, {0, 0}, 1, {{0, 0, 2}, {0, 1, 1}}, {0}, 1, {-1, -1}, {1, 1});
     trial = {{0, 0}, {0}};
     check(curvature_refit(weighted, s, budget, stats, trial) && std::abs(trial.x[1]) == 1 &&
               evaluate(weighted, trial.x, trial.lambda).passes(s),
           "weighted exchange with diagonal Q");
+    // Scaled equality coefficients (~1e8) should still cancel within scaled tolerance.
+    auto scaled_eq = make(2, {{0, 0, -1}, {1, 1, -1}}, {0, 0}, 1, {{0, 0, 1.3e8}, {0, 1, 2.9e8}}, {0}, 1,
+                          {-1, -1}, {1, 1});
+    trial = {{0, 0}, {0}};
+    check(curvature_refit(scaled_eq, s, budget, stats, trial) && std::abs(trial.x[1]) > 0.4 &&
+              evaluate(scaled_eq, trial.x, trial.lambda).passes(s),
+          "endpoint cancellation scales with equality row magnitude");
     auto circuit = make(3, {{0, 0, -1}}, {0, 0, 0}, 2, {{0, 0, 1}, {0, 1, 1}, {1, 0, 1}, {1, 2, 1}}, {0, 0},
                         2, {-1, -1, -1}, {1, 1, 1});
     trial = {{0, 0, 0}, {0, 0}};
@@ -437,6 +592,15 @@ void test_equality_face_repair() {
     budget.pass_limit = 60;
     check(!repair() && x == start && lambda == zero && verified.stationarity == 123,
           "a linear coordinate with an unbounded descent direction cannot commit a repair");
+    // Concave coordinate with positive gradient should still pick the lower-objective opposite bound.
+    auto concave = make(2, {{0, 0, 2}, {1, 1, -4}}, {0, 1}, 1, {{0, 0, 1}}, {1}, 1, {0, -1}, {3, 10});
+    x = {1, 0};
+    lambda = {0};
+    budget.passes = 0;
+    budget.pass_limit = 60;
+    check(polish_equality_face(concave, x, lambda, s, budget, iterations, verified) && x == Vector({1, 10}) &&
+              evaluate(concave, x, lambda).passes(s.abs_tol, s.rel_tol),
+          "concave face polish checks both finite endpoints");
 }
 
 void test_stationary_start(Backend backend) {
@@ -476,6 +640,21 @@ void test_stationary_start(Backend backend) {
     auto outside = solve(p, s, backend, {{2}, {0}});
     check(outside.status == Status::pass_limit && outside.residuals.primal == 1,
           "an out-of-box start must satisfy full original feasibility");
+    p = make(2, {{0, 0, 1e10}}, {0, 1}, 0, {}, {}, 0, {1, -2}, {1, 2});
+    const auto fixed = solve(p, s, backend);
+    check(fixed.status == Status::stationary && fixed.outer_calls == 0 && fixed.kkt_passes == 1 &&
+              fixed.residuals.dual_scale == 1e10 && fixed.x == Vector({1, 0}),
+          "a presolved zero start includes omitted fixed gradients in the dual scale");
+    p = make(1, {}, {-1}, 0, {}, {}, 0, {0}, {1});
+    s.kkt_pass_limit = 3;
+    s.outer_trace_interval = 1;
+    const auto box = solve(p, s, backend);
+    check(box.status == Status::stationary && box.kkt_passes == 3 && box.outer_trace.size() == 1 &&
+              box.outer_trace.front().sigma_mean == 0 && box.outer_trace.front().sigma_max == 0,
+          "box-only trace and final verification consume the expected work");
+    s.kkt_pass_limit = 2;
+    check(solve(p, s, backend).status == Status::pass_limit,
+          "a scaled candidate cannot bypass the final original-model audit");
 }
 
 void test_slack_multiplier_repair(Backend backend) {
@@ -667,6 +846,22 @@ void test_anderson_metric() {
           "Anderson uses the proximal and inverse penalty weights");
     check(step(0.05, 2) == 1 && step(0.1, 1) == 0,
           "metric Anderson retains the gain safeguard and sign projection");
+
+    s.anderson_memory = 3;
+    s.anderson_max_gain = 100;
+    Anderson<Cpu> aa(memory, 2, s);
+    for (int k = 0; k < 14; ++k) {
+        if (k == 7) aa.clear();
+        double input[] = {0, 0}, output[] = {double(k), double(k * k)};
+        aa.apply(input, output, 2, metric);
+        check(aa.count == std::min(3, k % 7), "Anderson history wraps and restarts");
+        for (int i = 0; i < aa.count; ++i)
+            for (int j = 0; j < aa.count; ++j) {
+                const auto u = aa.delta_f[i], v = aa.delta_f[j];
+                check(aa.cached_gram[i * aa.capacity + j] == u[0] * v[0] + u[1] * v[1],
+                      "cached Gram entries agree with recomputing every dot product");
+            }
+    }
 }
 
 void test_control_policies() {
@@ -1097,6 +1292,13 @@ void test_polish_pipeline(Backend backend) {
     trial = {{0}, {0}};
     check(!polish_active_face(wrong_sign, trial, s, budget, iterations, checked) &&
               trial.x[0] == 0 && trial.lambda[0] == 0, "no forbidden multiplier can make a joint fit succeed");
+    // Large RHS (> 1e154) must not overflow norm inside minres; set c = 1e160 so
+    // initial.dual_scale matches the 1e160 solution scale under non-FMA rounding.
+    auto huge_rhs = make(1, {{0, 0, 1}}, {1e160}, 1, {{0, 0, 1}}, {1e160}, 1, {-infinity}, {infinity});
+    trial = {{0}, {0}};
+    check(polish_active_face(huge_rhs, trial, s, budget, iterations, checked) &&
+              std::abs(trial.x[0] - 1e160) <= 1e153 && evaluate(huge_rhs, trial.x, trial.lambda).passes(s),
+          "minres norm handles RHS entries above 1e154");
 
     PolishSchedule schedule;
     check(schedule.due(1, 8, true, true, false, 10) && !schedule.due(2, 7, true, true, false, 10) &&
@@ -1379,6 +1581,8 @@ int main(int argc, char** argv) {
             std::cout << "Checked all policy combinations at both accuracies on " << argc - 2 << " models\n";
             return 0;
         }
+        test_scaling_and_sparse_products();
+        test_certificate_budget();
         test_equality_polish();
         test_equality_face_repair();
         test_equality_face_start();

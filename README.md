@@ -56,7 +56,7 @@ The new product and linear restoration stages use sparse host factorizations on 
 
 The standard acceptance test scales with the data. Use [the absolute audit](benchmarks/curvature_audit.py) to record raw projected stationarity and primal, sign and complementarity errors separately. A scaled pass can have substantial absolute error.
 
-The [stationarity follow-up](benchmark-results/stationarity/README.md) adds an absolute check to linear restoration when the absolute tolerance is positive. If the tentative solution misses that check, the solver recomputes the quadratic gradient, identifies active bounds with primal–dual barrier steps, and solves the reduced quadratic equations with preconditioned GMRES. A finite-box equality problem can also trigger this correction after a nominal pass if the dual tolerance covers the entire box width. An unsuccessful optional refinement leaves the prior point intact. The CLI reports `quadratic_refinement` on acceptance. No new solver settings are needed.
+The [stationarity follow-up](benchmark-results/stationarity/README.md) adds an absolute check to linear restoration when the absolute tolerance is positive. If the tentative solution misses that check, the solver recomputes the quadratic gradient, identifies active bounds with primal–dual barrier steps, and solves the reduced quadratic equations with preconditioned GMRES. A finite-box equality problem can also trigger this correction after a nominal pass if the dual tolerance covers the entire box width. An unsuccessful optional refinement leaves the prior point intact. The CLI reports `linear_restoration` if the linear phase sufficed and `quadratic_refinement` if the quadratic phase supplied the accepted point. No new solver settings are needed.
 
 ### Optional CPU search on a reduced face
 
@@ -126,6 +126,8 @@ A mixed problem is dense for this schedule when `nnz(A) > 32 * rows`. Exactly 32
 ### Detailed tuning and experiments
 
 The solver checks the starting primal point and projected multipliers before the first inner QP. A candidate must pass the original-model feasibility, stationarity and inequality complementarity checks within the work budget. A verified zero start can therefore return with zero outer updates. The JSON counters `completed_outer_updates` and `inner_continuations` distinguish completed subproblems from calls that resumed an unfinished inner solve.
+
+Each original-coordinate stopping audit and each CGLS iteration for a primal infeasibility certificate consumes one KKT pass. On a tight budget, the solver can return `pass_limit` before it verifies a candidate. The final residuals and objective describe the returned point even when the work limit prevents acceptance.
 
 The following opt-in settings address distinct causes of slow outer convergence.
 

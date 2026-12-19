@@ -3,6 +3,11 @@
 
 namespace pdnqp {
 struct Budget;
+struct CachedProducts {
+    const Vector* ax = nullptr;
+    const Vector* qx = nullptr;
+    const Vector* atl = nullptr;
+};
 
 // Try the next fit on substantial progress or after an increasing delay.
 // The wait runs on completed outer updates, never inner continuations.
@@ -62,7 +67,8 @@ bool project_equality_multipliers(const Problem&, const Vector& x, Vector& lambd
                                   std::int64_t& sweeps, Residuals& checked);
 // Project at fixed x on the full problem, constraining inequality signs and slack.
 bool fit_active_multipliers(const Problem&, const Vector& x, Vector& lambda, const Settings&, Budget&,
-                            std::int64_t& sweeps, Residuals& checked, Result* shared = nullptr);
+                            std::int64_t& sweeps, Residuals& checked, Result* shared = nullptr,
+                            const CachedProducts* cached = nullptr);
 bool restore_equalities(const Problem&, Start& trial, const Settings&, Budget&, std::int64_t& sweeps,
                         Residuals& checked, Result* stats = nullptr);
 } // namespace pdnqp
